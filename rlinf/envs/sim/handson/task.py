@@ -89,9 +89,8 @@ class HandsOnTaskEnv(gym.Env):
             and not terminated
         ):
             truncated = True
-        return observation, float(reward), bool(terminated), bool(truncated), {
-            "success": bool(info["succeed"]),
-        }
+        metrics = {"success": bool(info["succeed"])}
+        return observation, float(reward), bool(terminated), bool(truncated), metrics
 
     def close(self) -> None:
         """Release the Isaac Sim application owned by this environment."""
