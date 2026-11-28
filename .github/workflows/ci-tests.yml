@@ -117,6 +117,7 @@ jobs:
               - 'rlinf/runners/*reward*.py'
               - 'examples/embodiment/*'
               - 'examples/embodiment/config/*/**'
+              - 'examples/embodiment/config/handson_t34_ppo_mlp.yaml'
               # The SuperMimic CI configs build on this recipe.
               - 'examples/embodiment/config/supermimic*.yaml'
               - 'examples/diffusion/**'

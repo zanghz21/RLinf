@@ -12,7 +12,7 @@ IsaacLab 强化学习
 
    IsaacLab（图片来源：`IsaacLab <https://isaac-sim.github.io/IsaacLab/develop/source/overview/reinforcement-learning/rl_existing_scripts.html#rlinf>`__）。
 
-`IsaacLab <https://isaac-sim.github.io/IsaacLab/develop/source/overview/reinforcement-learning/rl_existing_scripts.html#rlinf>`__ 是 NVIDIA 的 GPU 加速机器人学习仿真器。你将使用 RLinf 在自定义 Franka 方块堆叠任务上，通过 PPO 微调 GR00T N1.5 或 OpenPI π₀.₅。
+`IsaacLab <https://isaac-sim.github.io/IsaacLab/develop/source/overview/reinforcement-learning/rl_existing_scripts.html#rlinf>`__ 是 NVIDIA 的 GPU 加速机器人学习仿真器。你可以用 PPO 在 Franka 方块堆叠任务上微调 GR00T N1.5 或 OpenPI π₀.₅，也可以在 HandsOn T34 任务上用状态观测训练 MLP，让网球滚过球门。
 
 概览
 ----------------------------------------
@@ -173,6 +173,38 @@ IsaacLab 强化学习
          bash examples/embodiment/run_embodiment.sh isaaclab_franka_stack_cube_ppo_openpi_pi05
 
       OpenPI 默认配置使用 ``actor,env,rollout: all`` 共置；按 GPU 显存预算调整 ``cluster.component_placement``、``rollout.pipeline_stage_num`` 和 ``actor.enable_offload``。独立评测请使用统一的 :doc:`Evaluation CLI <../../evaluations/reference/cli>` 并传入后缀 ``isaaclab_franka_stack_cube_ppo_openpi_pi05``。
+
+   .. tab-item:: HandsOn T34 MLP
+      :sync: handson-t34
+
+      **1. 准备仿真环境**
+
+      在配有 NVIDIA GPU 的 Linux 机器上安装 RLinf 的具身训练依赖，并按 `HandsOn PhysX 安装说明 <https://github.com/TsinghuaC3I/HandsOn/blob/c2d39af8ca294904d5b795ef50b8b49a0ce0e9fe/docs/installation.md>`__ 配好 Python 3.11、Isaac Sim 5.1 和 Isaac Lab 2.3.2。在 RLinf 根目录执行以下命令，把对应版本的任务和机器人资产装入当前环境。
+
+      .. code-block:: bash
+
+         git clone https://github.com/TsinghuaC3I/HandsOn.git ../HandsOn
+         git -C ../HandsOn checkout c2d39af8ca294904d5b795ef50b8b49a0ce0e9fe
+         python -m pip install -c ../HandsOn/requirements/simulator-constraints.txt -e ../HandsOn/handson
+
+      **2. 训练策略**
+
+      MLP 的 55 维输入依次为右手、左手共 52 维实测状态，以及球在世界坐标系中的 XYZ 位置，单位为米。策略以 30 Hz 输出 52 维相对动作。每一步按分量限制手掌平移、手掌旋转向量和手指关节角的变化量，上限依次为 0.02 米、0.10 弧度和 0.15 弧度。
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_embodiment.sh handson_t34_ppo_mlp
+
+      训练奖励除了原生成功奖励，还计入右掌到球、球到球门出口这两段距离的缩短量。查看 ``env/success_once`` 可了解原任务判定的成功率。
+
+      若要先验证训练流程，可采样 8 步并执行一次 PPO 更新。
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_embodiment.sh handson_t34_ppo_mlp \
+           runner.max_steps=1 runner.val_check_interval=-1 runner.save_interval=1 \
+           env.train.max_steps_per_rollout_epoch=8 algorithm.update_epoch=1 \
+           actor.global_batch_size=8 actor.micro_batch_size=8
 
 .. note::
 

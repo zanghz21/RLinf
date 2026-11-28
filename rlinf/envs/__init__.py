@@ -29,6 +29,7 @@ class SupportedEnvType(Enum):
     ROBOTWIN = "robotwin"
     ROBODOJO = "robodojo"
     ISAACLAB = "isaaclab"
+    HANDSON = "handson"
     METAWORLD = "metaworld"
     BEHAVIOR = "behavior"
     CALVIN = "calvin"
@@ -121,6 +122,10 @@ def get_env_cls(env_type: str, env_cfg=None):
         from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv
 
         return RoboDojoEnv
+    elif env_type == SupportedEnvType.HANDSON:
+        from rlinf.envs.sim.handson.handson_env import HandsOnEnv
+
+        return HandsOnEnv
     elif env_type == SupportedEnvType.ISAACLAB:
         from rlinf.envs.sim.isaaclab import REGISTER_ISAACLAB_ENVS
 

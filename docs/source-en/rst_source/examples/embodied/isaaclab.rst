@@ -14,7 +14,8 @@ IsaacLab RL
 
 `IsaacLab <https://isaac-sim.github.io/IsaacLab/develop/source/overview/reinforcement-learning/rl_existing_scripts.html#rlinf>`__ is NVIDIA's GPU-accelerated robot
 learning simulator. You'll use RLinf to PPO-fine-tune GR00T N1.5 or OpenPI π₀.₅ on a
-custom Franka cube-stacking task.
+custom Franka cube-stacking task. The HandsOn T34 example trains a state-based MLP
+to roll a tennis ball through a gate.
 
 Overview
 --------
@@ -175,6 +176,47 @@ Setup and Run
          bash examples/embodiment/run_embodiment.sh isaaclab_franka_stack_cube_ppo_openpi_pi05
 
       The default config collocates ``actor,env,rollout: all``; tune ``cluster.component_placement``, ``rollout.pipeline_stage_num``, and ``actor.enable_offload`` for your GPU memory budget. For standalone evaluation, pass ``isaaclab_franka_stack_cube_ppo_openpi_pi05`` to the unified :doc:`Evaluation CLI <../../evaluations/reference/cli>`.
+
+   .. tab-item:: HandsOn T34 MLP
+      :sync: handson-t34
+
+      **1. Prepare the simulation environment**
+
+      Use a Linux NVIDIA GPU with RLinf's embodied dependencies, Python 3.11,
+      Isaac Sim 5.1 and Isaac Lab 2.3.2. Follow the
+      `HandsOn PhysX installation guide <https://github.com/TsinghuaC3I/HandsOn/blob/c2d39af8ca294904d5b795ef50b8b49a0ce0e9fe/docs/installation.md>`__.
+      From the RLinf root, install the matching task and robot assets into the active environment:
+
+      .. code-block:: bash
+
+         git clone https://github.com/TsinghuaC3I/HandsOn.git ../HandsOn
+         git -C ../HandsOn checkout c2d39af8ca294904d5b795ef50b8b49a0ce0e9fe
+         python -m pip install -c ../HandsOn/requirements/simulator-constraints.txt -e ../HandsOn/handson
+
+      **2. Train the policy**
+
+      The MLP reads 55 values: 52 measured hand values (right then left) and
+      the ball's world XYZ position in metres. At 30 Hz it outputs 52 changes
+      relative to the measured hand state. Each component is bounded by
+      0.02 m for palm translation, 0.10 rad for palm rotation vectors and
+      0.15 rad for finger joints.
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_embodiment.sh handson_t34_ppo_mlp
+
+      PPO adds the decrease in two distances to the native success reward:
+      right palm to ball, and ball to the far edge of the gate opening.
+      Monitor ``env/success_once`` for success according to the original task.
+
+      For a smoke test, collect eight transitions and perform one PPO update:
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_embodiment.sh handson_t34_ppo_mlp \
+           runner.max_steps=1 runner.val_check_interval=-1 runner.save_interval=1 \
+           env.train.max_steps_per_rollout_epoch=8 algorithm.update_epoch=1 \
+           actor.global_batch_size=8 actor.micro_batch_size=8
 
 .. note::
 

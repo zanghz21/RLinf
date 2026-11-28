@@ -53,6 +53,100 @@ def _hetero_mode(**envs: dict):
     return OmegaConf.create({"envs": envs})
 
 
+def test_handson_t34_appends_live_world_ball_position(monkeypatch):
+    import sys
+    from types import ModuleType
+    from unittest.mock import Mock
+
+    from rlinf.envs.sim.handson.task import HandsOnTaskEnv
+
+    measured = np.linspace(-0.5, 0.5, 52, dtype=np.float32)
+    scene = Mock()
+    scene.control.state.return_value = (measured, {})
+    poses = [
+        {"state": {"ball_pose": [x, y, 0.83, 1, 0, 0, 0]}}
+        for x, y in [(0.1, -0.12), (0.13, -0.08)]
+    ]
+    scene.unwrapped.reset.return_value = (
+        poses[0],
+        {
+            "gate_frame_pose": [0, 0, 0.8, 1, 0, 0, 0],
+            "full_pass_local_y_threshold_m": 0.08,
+            "ball_radius_m": 0.03,
+        },
+    )
+    scene.control.step.return_value = (poses[1], 0.0, False, False, {"succeed": False})
+    tasks = ModuleType("handson.tasks")
+    factory = Mock()
+    factory.return_value.get_environment.return_value = scene
+    tasks.CONFIG_MAPPING = {"t34_roll_ball_through_gate": factory}
+    monkeypatch.setitem(sys.modules, "handson.tasks", tasks)
+
+    env = HandsOnTaskEnv()
+    initial, _ = env.reset(seed=17)
+    next_state, *_ = env.step(np.zeros(52, dtype=np.float32))
+    scene.unwrapped.reset.assert_called_once_with(seed=17, options=None)
+    for state, raw in zip((initial, next_state), poses, strict=True):
+        assert state.dtype == np.float32
+        np.testing.assert_allclose(state, [*measured, *raw["state"]["ball_pose"][:3]])
+
+
+def test_handson_preserves_terminal_observations_and_native_success(monkeypatch):
+    from rlinf.envs import get_env_cls
+    from rlinf.envs.sim.handson import handson_env
+
+    class FakeTask:
+        """Replace the external Kit scene with a deterministic two-step episode."""
+
+        def __init__(self, max_episode_steps):
+            self.limit = max_episode_steps
+
+        def reset(self, seed):
+            self.steps = 0
+            return np.zeros(55, dtype=np.float32), {}
+
+        def step(self, action):
+            self.steps += 1
+            success = bool(action[0] > 0)
+            truncated = self.steps == self.limit and not success
+            state = np.full(55, self.steps, dtype=np.float32)
+            return state, 0.25, success, truncated, {"success": success}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(handson_env, "HandsOnTaskEnv", FakeTask)
+    cfg = OmegaConf.create(
+        _env(
+            "handson",
+            2,
+            seed=42,
+            max_episode_steps=2,
+            auto_reset=True,
+            init_params={},
+        )
+    )
+    env = get_env_cls("handson")(cfg, 2, 0, 1, None)
+    try:
+        initial, _ = env.reset()
+        action = np.zeros((2, 2, 52), dtype=np.float32)
+        action[0, 0, 0] = 1
+        obs, rewards, term, trunc, infos = env.chunk_step(action)
+        assert initial["states"].shape == (2, 55)
+        assert obs[-1]["states"].count_nonzero() == 0
+        assert term.tolist() == [[False, True], [False, False]]
+        assert trunc.tolist() == [[False, False], [False, True]]
+        assert rewards.tolist() == [[0.25, 0], [0.25, 0.25]]
+        assert infos[-1]["valid_action_mask"].tolist() == [[True, False], [True, True]]
+        assert infos[-1]["final_observation"]["states"][:, 0].tolist() == [1, 2]
+        episode = infos[-1]["final_info"]["episode"]
+        assert episode["success_once"].tolist() == [True, False]
+        assert episode["episode_len"].tolist() == [1, 2]
+        assert episode["return"].tolist() == [0.25, 0.5]
+    finally:
+        env.close()
+
+
 def test_homogeneous_mode_is_hosted_unchanged_by_every_worker():
     mode_cfg = OmegaConf.create(_env("libero", 8))
     layout = EnvLayout(mode_cfg, world_size=2, path="env.train")

@@ -414,6 +414,7 @@ def prepare_actions(
     elif env_type in (
         SupportedEnvType.ROBOTWIN,
         SupportedEnvType.ROBODOJO,
+        SupportedEnvType.HANDSON,
         SupportedEnvType.EMBODICHAIN,
     ):
         chunk_actions = raw_chunk_actions
