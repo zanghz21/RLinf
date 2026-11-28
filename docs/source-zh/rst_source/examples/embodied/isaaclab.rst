@@ -197,14 +197,12 @@ IsaacLab 强化学习
 
       训练奖励除了原生成功奖励，还计入右掌到球、球到球门出口这两段距离的缩短量。查看 ``env/success_once`` 可了解原任务判定的成功率。
 
-      若要先验证训练流程，可采样 8 步并执行一次 PPO 更新。
+      验证训练和保存权重时，可先运行一个采样与更新周期。
 
       .. code-block:: bash
 
          bash examples/embodiment/run_embodiment.sh handson_t34_ppo_mlp \
-           runner.max_steps=1 runner.val_check_interval=-1 runner.save_interval=1 \
-           env.train.max_steps_per_rollout_epoch=8 algorithm.update_epoch=1 \
-           actor.global_batch_size=8 actor.micro_batch_size=8
+           runner.max_steps=1 runner.val_check_interval=-1 runner.save_interval=1
 
 .. note::
 

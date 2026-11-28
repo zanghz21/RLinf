@@ -209,14 +209,12 @@ Setup and Run
       right palm to ball, and ball to the far edge of the gate opening.
       Monitor ``env/success_once`` for success according to the original task.
 
-      For a smoke test, collect eight transitions and perform one PPO update:
+      To verify training and checkpointing, run one rollout and update cycle:
 
       .. code-block:: bash
 
          bash examples/embodiment/run_embodiment.sh handson_t34_ppo_mlp \
-           runner.max_steps=1 runner.val_check_interval=-1 runner.save_interval=1 \
-           env.train.max_steps_per_rollout_epoch=8 algorithm.update_epoch=1 \
-           actor.global_batch_size=8 actor.micro_batch_size=8
+           runner.max_steps=1 runner.val_check_interval=-1 runner.save_interval=1
 
 .. note::
 
