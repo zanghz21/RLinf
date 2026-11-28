@@ -91,7 +91,24 @@ class T34ParallelScene:
         class NativeT34(HandsOnABCIsaacLabEnv):
             def _configure_task_simulation_settings(self):
                 super()._configure_task_simulation_settings()
-                _replicate(self._stage, roots, offsets, self._sim.cfg.physics_prim_path)
+                sim = self._sim
+                reset = sim.reset
+
+                def reset_with_clones(*args, **kwargs):
+                    del sim.reset
+                    if not self.default_appearance_report:
+                        raise RuntimeError(
+                            "T34 requires a verified template before cloning"
+                        )
+                    _replicate(self._stage, roots, offsets, sim.cfg.physics_prim_path)
+                    return reset(*args, **kwargs)
+
+                # The pinned HandsOn runtime installs and verifies the default
+                # appearance between this hook and its first PhysX reset.
+                sim.reset = reset_with_clones
+
+            def _apply_reset_visual_randomization(self):
+                """Keep the verified template appearance fixed during rollouts."""
 
         kwargs = dict(TASKS[YCB01_TASK_NAME].native_contract()["constructor"])
         kwargs.update(
