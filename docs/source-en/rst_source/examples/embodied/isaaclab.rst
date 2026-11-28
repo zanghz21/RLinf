@@ -196,7 +196,10 @@ Setup and Run
       **2. Train the policy**
 
       The MLP reads 55 values: 52 measured hand values (right then left) and
-      the ball's world XYZ position in metres. At 30 Hz it outputs 52 changes
+      the ball's XYZ position in metres in the original task frame. The two
+      environments share one GPU PhysX scene and reset independently. Their
+      spacing in the scene is removed from all position observations.
+      At 30 Hz the policy outputs 52 changes
       relative to the measured hand state. Each component is bounded by
       0.02 m for palm translation, 0.10 rad for palm rotation vectors and
       0.15 rad for finger joints.
@@ -208,6 +211,16 @@ Setup and Run
       PPO adds the decrease in two distances to the native success reward:
       right palm to ball, and ball to the far edge of the gate opening.
       Monitor ``env/success_once`` for success according to the original task.
+
+      To check a successful gate passage, record the single-environment trajectory,
+      then replay it in each GPU slot. The check resets the other slot after eight
+      actions and compares the live robot, object and task state across that reset.
+      Use ``--case contact`` when recording to check a gate collision instead.
+
+      .. code-block:: bash
+
+         python tests/parity_tests/handson_t34.py reference /tmp/t34-success.npz --case success
+         python tests/parity_tests/handson_t34.py compare /tmp/t34-success.npz
 
       To verify training and checkpointing, run one rollout and update cycle:
 

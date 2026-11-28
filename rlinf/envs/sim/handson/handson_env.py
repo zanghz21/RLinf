@@ -20,13 +20,13 @@ import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
 
-from rlinf.envs.sim.handson.task import HandsOnTaskEnv
+from rlinf.envs.sim.handson.batch_task import HandsOnBatchTask
 from rlinf.envs.utils import valid_action_mask_from_counts
-from rlinf.envs.venv import SubprocVectorEnv
+from rlinf.envs.venv import SubprocEnvWorker
 
 
 class HandsOnEnv(gym.Env):
-    """Batch independent HandsOn PhysX scenes for the embodied rollout worker."""
+    """Run one GPU PhysX world per rollout worker, with indexed T34 resets."""
 
     def __init__(
         self,
@@ -57,10 +57,13 @@ class HandsOnEnv(gym.Env):
 
         init = OmegaConf.to_container(cfg.init_params, resolve=True)
         factory = partial(
-            HandsOnTaskEnv, max_episode_steps=cfg.max_episode_steps, **init
+            HandsOnBatchTask,
+            num_envs=num_envs,
+            max_episode_steps=cfg.max_episode_steps,
+            **init,
         )
-        # Kit and CUDA must initialize in a fresh interpreter for each scene.
-        self.env = SubprocVectorEnv([factory] * num_envs, context="spawn")
+        # Train and eval each own a Kit lifetime. Every slot in a batch shares it.
+        self.env = SubprocEnvWorker(factory, context="spawn")
 
     def update_reset_state_ids(self) -> None:
         """Sample the layouts to reuse within a fixed-reset rollout."""
@@ -76,7 +79,7 @@ class HandsOnEnv(gym.Env):
             seeds = self._reset_seeds[ids]
         else:
             seeds = self._rng.integers(2**31, size=len(ids))
-        self._states[ids], _ = self.env.reset(id=ids, seed=seeds.tolist())
+        self._states[ids], _ = self.env.reset(ids=ids, seeds=seeds)
         self._elapsed[ids] = 0
         self._returns[ids] = 0
         self._success[ids] = False
@@ -89,16 +92,15 @@ class HandsOnEnv(gym.Env):
         ids = self._ids[~(self._terminated | self._truncated)]
         rewards = np.zeros(self.num_envs, dtype=np.float32)
         if ids.size:
-            states, reward, terminated, truncated, infos = self.env.step(
-                actions[ids], id=ids
-            )
-            self._states[ids] = states
-            rewards[ids] = reward
+            self.env.send(actions)
+            states, reward, terminated, truncated, info = self.env.recv()
+            self._states[ids] = states[ids]
+            rewards[ids] = reward[ids]
             self._elapsed[ids] += 1
             self._returns[ids] += rewards[ids]
-            self._success[ids] |= [info["success"] for info in infos]
-            self._terminated[ids] = terminated
-            self._truncated[ids] = truncated & ~terminated
+            self._success[ids] |= info["success"][ids]
+            self._terminated[ids] = terminated[ids]
+            self._truncated[ids] = (truncated & ~terminated)[ids]
         metrics = {
             "success_once": torch.from_numpy(self._success.copy()),
             "return": torch.from_numpy(self._returns.copy()),
@@ -169,6 +171,6 @@ class HandsOnEnv(gym.Env):
         )
 
     def close(self) -> None:
-        """Close every native scene and its simulator process."""
+        """Release the simulator process that owns this batch."""
         if not self.env.is_closed:
             self.env.close()

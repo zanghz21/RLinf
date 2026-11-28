@@ -89,7 +89,7 @@ actor:
   enable_offload: false
   model:
     policy_setup: handson
-    # Measured right/left EEF52 followed by the ball's world XYZ in metres.
+    # Measured EEF52 and ball XYZ in the original (per-slot) world frame.
     obs_dim: 55
     action_dim: 52
     num_action_chunks: 1

@@ -98,24 +98,31 @@ def test_handson_preserves_terminal_observations_and_native_success(monkeypatch)
     class FakeTask:
         """Replace the external Kit scene with a deterministic two-step episode."""
 
-        def __init__(self, max_episode_steps):
+        def __init__(self, num_envs, max_episode_steps):
             self.limit = max_episode_steps
+            self.steps = np.zeros(num_envs, dtype=np.int64)
 
-        def reset(self, seed):
-            self.steps = 0
-            return np.zeros(55, dtype=np.float32), {}
+        def reset(self, ids, seeds):
+            self.steps[ids] = 0
+            return np.zeros((len(ids), 55), dtype=np.float32), {}
 
         def step(self, action):
             self.steps += 1
-            success = bool(action[0] > 0)
-            truncated = self.steps == self.limit and not success
-            state = np.full(55, self.steps, dtype=np.float32)
-            return state, 0.25, success, truncated, {"success": success}
+            success = action[:, 0] > 0
+            truncated = (self.steps == self.limit) & ~success
+            state = np.repeat(self.steps[:, None], 55, axis=1).astype(np.float32)
+            return (
+                state,
+                np.full(len(action), 0.25),
+                success,
+                truncated,
+                {"success": success},
+            )
 
         def close(self):
             pass
 
-    monkeypatch.setattr(handson_env, "HandsOnTaskEnv", FakeTask)
+    monkeypatch.setattr(handson_env, "HandsOnBatchTask", FakeTask)
     cfg = OmegaConf.create(
         _env(
             "handson",
@@ -816,3 +823,100 @@ def test_config_needs_grpo_envs_to_stop_trajectories_at_their_first_done():
 
     with pytest.raises(AssertionError, match=r"env.train.envs.maniskill needs"):
         validate_env_training_cfg(cfg, layout, stage_num=1, actor_world_size=2)
+
+
+def test_handson_batched_events_match_original_substep_checker():
+    pytest.importorskip("handson")
+    from handson.sim.isaaclab import ycb01_semantics as rules
+    from handson.sim.isaaclab.abc_collection_env import HandsOnABCIsaacLabEnv
+
+    from rlinf.envs.sim.handson.parallel_task import ParallelT34Task
+
+    n = 8
+    batch = ParallelT34Task(n, "cpu", max_episode_steps=5)
+    layouts = batch.sample_layout(range(n), 0.89, np.zeros((1, 3)))
+    poses = {key: value.clone() for key, value in layouts.items()}
+    ball = poses[rules.YCB01_BALL_NAME]
+    obs = torch.zeros((n, 55))
+    obs[:, 52:] = ball[:, :3]
+    batch.reset(torch.arange(n), layouts, obs)
+    oracles = []
+    rotations = []
+    for i in range(n):
+        env = HandsOnABCIsaacLabEnv(
+            rules.YCB01_TASK_NAME,
+            launch_isaac=False,
+            image_obs=False,
+            hz=0,
+            randomize=True,
+        )
+        env.reset(seed=i)
+        native_layout = rules.sample_ycb01_layout(
+            env._random, randomize=True, table_top_z=env._current_table_top_z()
+        )
+        for name, expected in native_layout.items():
+            np.testing.assert_array_equal(layouts[name][i], expected)
+        frame = layouts["gate_frame"][i].numpy()
+        env._ycb01_gate_frame_pose = frame
+        env._ycb01_reset_post_poses = {
+            name: layouts[name][i].numpy() for name in rules.YCB01_GATE_BODY_NAMES
+        }
+        # Supply the same measured poses and reduced contact channels to both checkers.
+        env._refresh_object_poses = lambda: None
+        env._c04_contact_force = float
+        env._ycb01_contact_available = env._ycb01_gate_contact_available = True
+        env._ycb01_previous_ball_position = ball[i, :3].numpy().copy()
+        env._ycb01_start_side_seen = True
+        oracles.append(env)
+        rotations.append(rules.quaternion_wxyz_to_matrix(frame[3:]))
+
+    force = torch.zeros(n)
+    ball_gate = torch.zeros((n, 2))
+    hand_gate = torch.zeros_like(ball_gate)
+    for tick in range(20):
+        # Rows exercise a full pass, no right-hand contact, a diagonal escape,
+        # box contacts, a sustained lift, a toppled box and a fall.
+        force.fill_(0.002 if tick == 0 else 0)
+        force[1] = 0
+        for i, rotation in enumerate(rotations):
+            y = (-0.055, 0.018, 0.095)[min(tick, 2)] if i < 4 else -0.055
+            if i == 0 and tick > 0:
+                y = 0.095
+            x = 0.10 if i == 2 and tick >= 2 else 0.0
+            z = rules.YCB01_BALL_RADIUS_M + (0.03 if i == 4 else 0)
+            world = layouts["gate_frame"][i, :3].numpy() + rotation @ [x, y, z]
+            ball[i, :3] = torch.from_numpy(world)
+        ball_gate[3, 0] = 0.003 if tick == 2 else 0
+        poses[rules.YCB01_LEFT_GATE_NAME][5, 3:] = torch.tensor([0.9, 0.4, 0, 0])
+        ball[6, 0] = 0.40
+        hand_gate[7, 1] = 0.002 if tick == 0 else 0
+        batch.substep(poses, force, ball_gate, hand_gate)
+        for i, env in enumerate(oracles):
+            env._poses = {key: pose[i].numpy() for key, pose in poses.items()}
+            env._ycb01_ball_contact_view = force[i]
+            env._ycb01_ball_gate_contact_views = dict(enumerate(ball_gate[i]))
+            env._ycb01_hand_gate_contact_views = dict(enumerate(hand_gate[i]))
+            env._update_ycb01_events()
+            assert batch.center_crossed[i].item() == env._ycb01_center_crossed
+            assert batch.full_passed[i].item() == env._ycb01_full_passed
+            assert batch.hand_contact_seen[i].item() == env._ycb01_hand_contact_seen
+            expected_code = {
+                None: 0,
+                "ball_lifted_or_thrown": 1,
+                "ball_fell_off_table": 2,
+                "gate_displaced_or_toppled": 3,
+                "ball_or_hand_touched_gate": 4,
+            }[env._ycb01_failure_reason]
+            assert batch.failure[i].item() == expected_code
+
+        if tick % 4 == 3:
+            obs[:, 52:] = ball[:, :3]
+            _, terminated, truncated, success = batch.transition(obs)
+            assert success.tolist() == [env._compute_success_now() for env in oracles]
+            assert terminated.tolist() == [
+                env._compute_success_now() or env._compute_failure() for env in oracles
+            ]
+    assert success.tolist() == [True, False, False, False, False, False, False, False]
+    assert truncated.tolist() == [False, True, True, False, False, False, False, False]
+    for env in oracles:
+        env.close()

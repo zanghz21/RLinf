@@ -189,13 +189,22 @@ IsaacLab 强化学习
 
       **2. 训练策略**
 
-      MLP 的 55 维输入依次为右手、左手共 52 维实测状态，以及球在世界坐标系中的 XYZ 位置，单位为米。策略以 30 Hz 输出 52 维相对动作。每一步按分量限制手掌平移、手掌旋转向量和手指关节角的变化量，上限依次为 0.02 米、0.10 弧度和 0.15 弧度。
+      默认两个实例在同一个 GPU PhysX 场景中运行，可以分别重置。每个实例沿用原任务的坐标系，观测中的位置已扣除实例在共享场景中的平移。MLP 的 55 维输入依次为右手、左手共 52 维实测状态和球的 XYZ 位置，单位为米。
+
+      策略以 30 Hz 输出 52 维相对动作。每一步按分量限制手掌平移、手掌旋转向量和手指关节角的变化量，上限依次为 0.02 米、0.10 弧度和 0.15 弧度。
 
       .. code-block:: bash
 
          bash examples/embodiment/run_embodiment.sh handson_t34_ppo_mlp
 
       训练奖励除了原生成功奖励，还计入右掌到球、球到球门出口这两段距离的缩短量。查看 ``env/success_once`` 可了解原任务判定的成功率。
+
+      可以先录下原版单实例的成功过门轨迹，再让两个 GPU 实例分别重放。每次重放到第 8 步时，脚本会重置另一个实例，并检查重放实例的机器人、物体和任务状态是否逐项保持一致。录制时指定 ``--case contact`` 可验证碰门失败的轨迹。
+
+      .. code-block:: bash
+
+         python tests/parity_tests/handson_t34.py reference /tmp/t34-success.npz --case success
+         python tests/parity_tests/handson_t34.py compare /tmp/t34-success.npz
 
       验证训练和保存权重时，可先运行一个采样与更新周期。
 
