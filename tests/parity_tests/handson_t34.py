@@ -12,12 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Save one native reference trace, then compare it with both GPU slots.
+"""Save one native reference trace, then compare it with selected GPU slots.
 
 Run `python tests/parity_tests/handson_t34.py reference /tmp/t34.npz` followed
-by the same command with `compare`. Add `--slot 0` or `--slot 1` to compare
-one slot and independently reset its neighbor. For a full pass through the
-gate, generate a separate trace with `reference /tmp/pass.npz --case success`.
+by the same command with `compare` to replay both slots. Use `--num-envs 3 --slot 2`
+to replay the third slot and independently reset its neighbor. For a full pass
+through the gate, generate a trace with `reference /tmp/pass.npz --case success`.
 """
 
 import argparse
@@ -135,7 +135,7 @@ def save_reference(path, receipt, case):
 
 
 def snapshot(env):
-    """Read independent copies of the live physics and task buffers for both slots."""
+    """Read independent copies of the live physics and task buffers for every slot."""
     import torch
 
     state = {}
@@ -153,7 +153,11 @@ def snapshot(env):
         state[f"{name}/pose"] = view.get_transforms().clone()
         state[f"{name}/velocity"] = view.get_velocities().clone()
     for name, value in vars(env.task).items():
-        if isinstance(value, torch.Tensor) and value.ndim and value.shape[0] == 2:
+        if (
+            isinstance(value, torch.Tensor)
+            and value.ndim
+            and value.shape[0] == env.scene.num_envs
+        ):
             state[f"task/{name}"] = value.clone()
     return state
 
@@ -165,13 +169,14 @@ def verify_reset(env, replay_slot, reset_slot):
     before = snapshot(env)
     obs, _ = env.reset(np.array([reset_slot]), np.array([91]))
     after = snapshot(env)
+    untouched = torch.arange(env.scene.num_envs, device=env.scene.device) != reset_slot
     for name, value in before.items():
         torch.testing.assert_close(
-            value[replay_slot],
-            after[name][replay_slot],
+            value[untouched],
+            after[name][untouched],
             rtol=0,
             atol=0,
-            msg=lambda why: f"Reset of slot {reset_slot} modified slot {replay_slot} {name}: {why}",
+            msg=lambda why: f"Slot {reset_slot} reset changed another slot's {name}: {why}",
         )
     assert obs.shape == (1, 55)
     assert env.task.steps[replay_slot].item() == 8
@@ -211,6 +216,24 @@ def first_step(flags):
     return int(steps[0] + 1) if steps.size else None
 
 
+def verify_fixture_poses(scene):
+    """Check live PhysX poses after the replicated world joints have settled."""
+    import torch
+
+    for body in (
+        "/World/Task/target/target",
+        "/World/Task/rokae_center_components/rokae_center_components",
+        "/World/HandsOnRobots/CenterRig/rokae_center/rokae_center",
+    ):
+        paths = scene._paths(body)
+        view = scene._physics_view.create_rigid_body_view(paths)
+        assert list(view.prim_paths) == paths
+        positions = view.get_transforms()[:, :3] - scene.origins
+        torch.testing.assert_close(
+            positions, positions[:1].expand_as(positions), atol=1e-3, rtol=0
+        )
+
+
 def verify_actuator_targets(env):
     import torch
     from handson.eef52 import decode_command, live_state
@@ -227,7 +250,9 @@ def verify_actuator_targets(env):
     native._apply_action(decode_command(target.ravel()))
     native._apply_joint_targets()
     env.control.apply(
-        torch.tensor(np.tile(raw_action, (2, 1)), device=env.scene.device)
+        torch.as_tensor(raw_action, device=env.scene.device).expand(
+            env.scene.num_envs, -1
+        )
     )
     max_error = 0.0
     for side, view in env.scene.articulations.items():
@@ -239,23 +264,26 @@ def verify_actuator_targets(env):
 
 
 def compare(env, trace, replay_slot):
-    # Both slots start from the same native seed. Each comparison resets the
+    # All slots start from the same native seed. Each comparison resets a
     # neighbor mid-trajectory while the selected slot replays the reference.
-    reset_slot = 1 - replay_slot
+    num_envs = env.scene.num_envs
+    reset_slot = (replay_slot + 1) % num_envs
     seed = int(trace["seed"]) if "seed" in trace else 17
-    obs, _ = env.reset(np.array([0, 1]), np.full(2, seed))
-    np.testing.assert_allclose(obs[0], obs[1], atol=2e-5, rtol=0)
+    obs, _ = env.reset(np.arange(num_envs), np.full(num_envs, seed))
+    np.testing.assert_allclose(
+        obs, np.broadcast_to(obs[0], obs.shape), atol=2e-5, rtol=0
+    )
     target_error = verify_actuator_targets(env)
     states, rewards, endings, contacts = [obs[replay_slot].copy()], [], [], []
     unchanged_buffers = 0
     neighbor_travel = 0.0
     initial_left = obs[reset_slot, 26:29].copy()
+    actions = np.zeros((num_envs, 52), dtype=np.float32)
     for i in range(len(trace["actions"]) + 2):
-        pair = np.zeros((2, 52), dtype=np.float32)
-        pair[replay_slot] = trace["actions"][min(i, len(trace["actions"]) - 1)]
-        pair[reset_slot, 26] = 0.6 * np.cos(i / 8)
-        pair[reset_slot, 32:52] = 0.1
-        obs, reward, term, trunc, info = env.step(pair)
+        actions[replay_slot] = trace["actions"][min(i, len(trace["actions"]) - 1)]
+        actions[reset_slot, 26] = 0.6 * np.cos(i / 8)
+        actions[reset_slot, 32:52] = 0.1
+        obs, reward, term, trunc, info = env.step(actions)
         states.append(obs[replay_slot].copy())
         rewards.append(reward[replay_slot])
         endings.append(
@@ -268,13 +296,14 @@ def compare(env, trace, replay_slot):
             ]
         )
         if i == 7:
+            verify_fixture_poses(env.scene)
             neighbor_travel = float(
                 np.linalg.norm(obs[reset_slot, 26:29] - initial_left)
             )
             assert neighbor_travel > 1e-3, (
                 f"Slot {reset_slot} did not respond to its left-palm command"
             )
-            assert np.linalg.norm(obs[0, :3] - obs[1, :3]) > 1e-3
+            assert np.linalg.norm(obs[replay_slot, :3] - obs[reset_slot, :3]) > 1e-3
             unchanged_buffers = verify_reset(env, replay_slot, reset_slot)
         if i > 7:
             assert env.task.steps[replay_slot].item() == i + 1
@@ -290,6 +319,7 @@ def compare(env, trace, replay_slot):
     native_steps, parallel_steps = len(trace["actions"]), len(rewards)
     contacts = np.asarray(contacts)
     stats = {
+        "num_envs": num_envs,
         "replay_slot": replay_slot,
         "reset_slot": reset_slot,
         "seed": seed,
@@ -354,7 +384,7 @@ def compare(env, trace, replay_slot):
     assert stats["mean_shaping_abs_error"] < 0.01
 
 
-def supervise(mode, trace, slots, case):
+def supervise(mode, trace, slots, case, num_envs):
     """Require each fresh Kit process to acknowledge completing all checks."""
     failures = []
     with TemporaryDirectory(prefix="t34-parity-") as directory:
@@ -370,7 +400,7 @@ def supervise(mode, trace, slots, case):
                 str(receipt),
             ]
             if slot is not None:
-                command += ["--slot", str(slot)]
+                command += ["--slot", str(slot), "--num-envs", str(num_envs)]
             if mode == "reference":
                 command += ["--case", case]
             result = subprocess.run(command)
@@ -400,24 +430,37 @@ if __name__ == "__main__":
     parser.add_argument(
         "--slot",
         type=int,
-        choices=[0, 1],
-        help="Replay slot in the two-environment scene.",
+        help="Replay only this slot (default: replay each slot).",
+    )
+    parser.add_argument(
+        "--num-envs", type=int, help="GPU slots in compare mode (default: 2)."
     )
     parser.add_argument("--receipt", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.mode == "reference" and args.slot is not None:
-        parser.error("--slot applies to compare mode")
+    if args.mode == "reference" and (
+        args.slot is not None or args.num_envs is not None
+    ):
+        parser.error("--slot and --num-envs apply to compare mode")
+    num_envs = 2 if args.num_envs is None else args.num_envs
+    if num_envs < 2:
+        parser.error("--num-envs must be at least 2 to test independent reset")
+    if args.slot is not None and not 0 <= args.slot < num_envs:
+        parser.error(f"--slot must be between 0 and {num_envs - 1}")
     if args.mode == "compare" and args.case is not None:
         parser.error("--case applies to reference mode")
     if args.receipt is None:
-        slots = (0, 1) if args.mode == "compare" and args.slot is None else (args.slot,)
-        supervise(args.mode, args.trace, slots, args.case or "contact")
+        slots = (
+            range(num_envs)
+            if args.mode == "compare" and args.slot is None
+            else (args.slot,)
+        )
+        supervise(args.mode, args.trace, slots, args.case or "contact", num_envs)
     elif args.mode == "reference":
         save_reference(args.trace, args.receipt, args.case or "contact")
     else:
         from rlinf.envs.sim.handson.batch_task import HandsOnBatchTask
 
-        batch = HandsOnBatchTask(num_envs=2, max_episode_steps=1044)
+        batch = HandsOnBatchTask(num_envs=num_envs, max_episode_steps=1044)
         try:
             with np.load(args.trace, allow_pickle=False) as trace:
                 compare(batch, trace, args.slot)

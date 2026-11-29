@@ -20,20 +20,65 @@ import numpy as np
 import torch
 
 
-def _replicate(stage, roots, origins, physics_scene_path):
-    from isaacsim.core.cloner import Cloner
-    from pxr import Gf, Usd, UsdGeom, UsdPhysics
+def _clone_task_environments(stage, num_envs, physics_scene_path):
+    from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
+    from pxr import Gf, Usd, UsdPhysics
 
-    # Reference the whole namespace so joints and physics material bindings
-    # are remapped together (the ball material lives outside /World/Task).
-    # Keep the simulation context's PhysicsScene and global lights singletons.
+    # HandsOn controls its original robots by absolute path. Keep /World as
+    # slot zero. A sibling namespace can reference /World without a USD cycle.
+    class CloneScene(InteractiveScene):
+        @property
+        def env_ns(self):
+            return "/T34Envs"
+
+    count = num_envs - 1
+    scene = CloneScene(
+        InteractiveSceneCfg(
+            num_envs=count,
+            env_spacing=0.0,
+            replicate_physics=True,
+            # Use explicit collision groups so the original slot participates
+            # in the same filtering as the managed slots and shared floor.
+            filter_collisions=False,
+            clone_in_fabric=False,
+        )
+    )
+    # Reserve the origin for HandsOn. Keep the grid within two metres of
+    # zero on each axis: float32 positions tens of metres away change the
+    # ball's rolling distance. Collision groups isolate overlapping geometry.
+    width = math.ceil(math.sqrt(num_envs))
+    slots = np.arange(1, num_envs)
+    axis = np.arange(width)
+    axis[(width + 1) // 2 :] -= width
+    axis = axis * (4.0 / width)
+    positions = np.column_stack(
+        (axis[slots % width], axis[slots // width], np.zeros_like(slots))
+    )
+    # GridCloner reuses these transforms in clone_environments().
+    scene.cloner.get_clone_transforms(count, position_offsets=positions)
+
+    template = stage.GetPrimAtPath(scene.env_prim_paths[0])
+    template.GetReferences().AddInternalReference("/World")
     source = stage.GetPrimAtPath("/World")
     retained = {"Task", "HandsOnRobots", "PhysicsMaterials", "Looks"}
-    omit = [p.GetName() for p in source.GetChildren() if p.GetName() not in retained]
-    # A joint with a missing body has a world-space anchor at that end.
-    # Moving its parent Xform alone leaves the original world anchor in place.
-    world_anchors = []
-    for prim in Usd.PrimRange(source):
+    for child in source.GetChildren():
+        if child.GetName() not in retained:
+            stage.OverridePrim(
+                template.GetPath().AppendChild(child.GetName())
+            ).SetActive(False)
+
+    # T34's kinematic floor has the local world frame. Anchor auxiliary rigs
+    # to it because the PhysX replicator does not translate a joint's world
+    # endpoint for each replica. Keep the fixed-base hands as articulations.
+    floor_path = "Task/worldBody/floor"
+    floor = template.GetPath().AppendPath(floor_path)
+    floor_body = UsdPhysics.RigidBodyAPI(stage.GetPrimAtPath(floor))
+    if not floor_body or not floor_body.GetKinematicEnabledAttr().Get():
+        raise RuntimeError("T34 requires a kinematic floor for its fixture anchors")
+    # Its PhysX plane extends infinitely in XY. Share the original collider
+    # across lanes and retain each local floor body as a joint endpoint.
+    stage.GetPrimAtPath(floor.AppendPath("collisions/CollisionPlane")).SetActive(False)
+    for prim in Usd.PrimRange(template):
         if not prim.IsA(UsdPhysics.Joint):
             continue
         joint = UsdPhysics.Joint(prim)
@@ -41,28 +86,29 @@ def _replicate(stage, roots, origins, physics_scene_path):
         body1 = joint.GetBody1Rel().GetTargets()
         if bool(body0) != bool(body1):
             attr = joint.GetLocalPos1Attr() if body0 else joint.GetLocalPos0Attr()
-            world_anchors.append(
-                (
-                    prim.GetPath().MakeRelativePath(source.GetPath()),
-                    attr.GetName(),
-                    attr.Get(),
-                )
-            )
-    for root, origin in zip(roots[1:], origins[1:], strict=True):
-        xform = UsdGeom.Xform.Define(stage, root)
-        xform.GetPrim().GetReferences().AddInternalReference("/World")
-        xform.AddTranslateOp(opSuffix="envOrigin").Set(Gf.Vec3d(*origin))
-        for name in omit:
-            stage.OverridePrim(f"{root}/{name}").SetActive(False)
-        for path, name, position in world_anchors:
-            joint = stage.GetPrimAtPath(xform.GetPath().AppendPath(path))
-            joint.GetAttribute(name).Set(position + Gf.Vec3f(*origin))
+            body = stage.GetPrimAtPath((body0 or body1)[0])
+            if body.HasAPI(UsdPhysics.ArticulationRootAPI):
+                world_end = joint.GetBody1Rel() if body0 else joint.GetBody0Rel()
+                world_end.SetTargets([floor])
+                joint.CreateExcludeFromArticulationAttr(True)
+            else:
+                attr.Set(attr.Get() + Gf.Vec3f(*positions[0]))
 
-    # The native cloner installs the scene-wide inverted collision filter and
-    # one self-colliding group per lane. Even a ball leaving its own table
-    # cannot collide with objects in neighboring lanes.
-    if len(roots) > 1:
-        Cloner(stage=stage).filter_collisions(physics_scene_path, "/T34Groups", roots)
+    scene.clone_environments(copy_from_source=False)
+    shared_floor = source.GetPath().AppendPath(floor_path)
+    scene.cloner.filter_collisions(
+        physics_scene_path,
+        "/T34Groups",
+        ["/World", *scene.env_prim_paths],
+        global_paths=[str(shared_floor)],
+    )
+    # The shared floor is a descendant of /World. Give it membership only
+    # in the global group, which collides with every environment.
+    original_group = stage.GetPrimAtPath("/T34Groups/group0")
+    Usd.CollectionAPI.Get(original_group, "colliders").CreateExcludesRel().AddTarget(
+        shared_floor
+    )
+    return scene
 
 
 class T34ParallelScene:
@@ -81,14 +127,10 @@ class T34ParallelScene:
         if num_envs < 1 or self.device.type != "cuda":
             raise ValueError("Parallel T34 requires at least one environment and CUDA")
         self.num_envs = num_envs
-        self.roots = ["/World"] + [f"/World_{i:06d}" for i in range(1, num_envs)]
-        width = math.ceil(math.sqrt(num_envs))
-        offsets = [
-            (3.0 * (i % width), 3.0 * (i // width), 0.0) for i in range(num_envs)
-        ]
-        roots = self.roots
 
         class NativeT34(HandsOnABCIsaacLabEnv):
+            clone_scene = None
+
             def _configure_task_simulation_settings(self):
                 super()._configure_task_simulation_settings()
                 sim = self._sim
@@ -100,7 +142,10 @@ class T34ParallelScene:
                         raise RuntimeError(
                             "T34 requires a verified template before cloning"
                         )
-                    _replicate(self._stage, roots, offsets, sim.cfg.physics_prim_path)
+                    if num_envs > 1:
+                        self.clone_scene = _clone_task_environments(
+                            self._stage, num_envs, sim.cfg.physics_prim_path
+                        )
                     return reset(*args, **kwargs)
 
                 # The pinned HandsOn runtime installs and verifies the default
@@ -125,9 +170,13 @@ class T34ParallelScene:
         self._gate_names = YCB01_GATE_BODY_NAMES
         try:
             self.native.reset(seed=0)
-            self.origins = torch.tensor(
-                offsets, dtype=torch.float32, device=self.device
-            )
+            self.roots = ["/World"]
+            self.origins = torch.zeros((1, 3), device=self.device)
+            if self.native.clone_scene is not None:
+                self.roots.extend(self.native.clone_scene.env_prim_paths)
+                self.origins = torch.cat(
+                    (self.origins, self.native.clone_scene.env_origins)
+                )
             self._physics_view = self.native._task_physics_sim_view
             self.reset_hand_points = np.array(
                 [

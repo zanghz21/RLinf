@@ -199,6 +199,10 @@ Setup and Run
       the ball's XYZ position in metres in the original task frame. The two
       environments share one GPU PhysX scene and reset independently. Their
       spacing in the scene is removed from all position observations.
+      Isaac Lab clones the verified scene with ``InteractiveScene.clone_environments()``.
+      A compact grid keeps rolling-ball coordinates close to the origin. At high
+      instance counts the geometry overlaps visually. Each environment has its
+      own collision group and all environments share the original ground plane.
       At 30 Hz the policy outputs 52 changes
       relative to the measured hand state. Each component is bounded by
       0.02 m for palm translation, 0.10 rad for palm rotation vectors and
