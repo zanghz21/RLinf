@@ -18,6 +18,8 @@ from collections.abc import Sequence
 import numpy as np
 import torch
 
+from rlinf.envs.sim.handson.layout_rng import LayoutRandomState
+
 
 class ParallelT34Task:
     """Evaluate HandsOn's YCB01 events per PhysX substep in environment-local frames."""
@@ -69,29 +71,101 @@ class ParallelT34Task:
         """Sample the original seeded, robot-clear pose distribution for reset rows."""
         if isinstance(hand_points, torch.Tensor):
             hand_points = hand_points.detach().cpu().numpy()
-        hand_points = np.asarray(hand_points, dtype=np.float64)
-        layouts = []
-        for row, seed in enumerate(seeds):
-            points = hand_points[row] if hand_points.ndim == 3 else hand_points
-            rng = np.random.RandomState(int(seed))
-            # HandsOn draws even the fixed (0, 0) T34 table-height interval.
-            rng.uniform(0.0, 0.0)
-            for _ in range(64):
-                layout = self.rules.sample_ycb01_layout(
-                    rng, randomize=True, table_top_z=table_top_z
-                )
-                ball = layout[self.rules.YCB01_BALL_NAME][:3]
-                if np.all(np.linalg.norm(points - ball, axis=-1) >= 0.075):
-                    layouts.append(layout)
-                    break
-            else:
-                raise RuntimeError(f"T34 found no robot-clear reset for seed {seed}")
-        return {
-            name: torch.as_tensor(
-                np.stack([layout[name] for layout in layouts]), device=self.device
+        hand_points = np.atleast_2d(np.asarray(hand_points, dtype=np.float64))
+        seeds = np.asarray(seeds)
+        rng = LayoutRandomState(seeds)
+        # HandsOn consumes a draw even for its fixed (0, 0) table-height range.
+        rng.random_sample(1)
+        names = (
+            *self.rules.YCB01_GATE_BODY_NAMES,
+            self.rules.YCB01_BALL_NAME,
+            "gate_frame",
+        )
+        result = np.empty((len(seeds), len(names), 7), dtype=np.float64)
+        pending = np.arange(len(seeds))
+        invalid_layouts = np.zeros(len(seeds), dtype=int)
+        blocked_layouts = np.zeros(len(seeds), dtype=int)
+        while pending.size:
+            poses, valid = self._layout_proposals(
+                rng.random_sample(5)[pending], table_top_z
             )
-            for name in layouts[0]
-        }
+            points = hand_points[pending] if hand_points.ndim == 3 else hand_points
+            distances = np.linalg.norm(points - poses[:, 2, None, :3], axis=-1)
+            clear = (distances >= 0.075).all(axis=1)
+            accepted = valid & clear
+            result[pending[accepted]] = poses[accepted]
+
+            # A geometrically valid proposal starts a fresh inner rejection
+            # budget, even if HandsOn subsequently rejects it for hand clearance.
+            invalid_layouts[pending] = np.where(valid, 0, invalid_layouts[pending] + 1)
+            blocked_layouts[pending] += valid & ~clear
+            if (invalid_layouts[pending] >= self.rules.YCB01_LAYOUT_ATTEMPTS).any():
+                raise RuntimeError(
+                    "YCB01 could not sample a complete collision-clear reset layout"
+                )
+            exhausted = pending[blocked_layouts[pending] >= 64]
+            if exhausted.size:
+                raise RuntimeError(
+                    f"T34 found no robot-clear reset for seed {seeds[exhausted[0]]}"
+                )
+            pending = pending[~accepted]
+
+        batch = torch.as_tensor(result, device=self.device)
+        return dict(zip(names, batch.unbind(dim=1), strict=True))
+
+    def _layout_proposals(
+        self, draws: np.ndarray, table_top_z: float
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Build gate-post, ball and frame poses and check their reset bounds."""
+        rules = self.rules
+        jitter = rules.YCB01_GATE_CENTER_JITTER_XY
+        center = rules.YCB01_GATE_CENTER_XY + (-jitter + 2 * jitter * draws[:, :2])
+        yaw_limit = rules.YCB01_GATE_YAW_LIMIT_DEG
+        yaw = np.deg2rad(-yaw_limit + 2 * yaw_limit * draws[:, 2])
+        x_limit = rules.YCB01_BALL_LOCAL_X_LIMIT_M
+        y_min, y_max = rules.YCB01_BALL_LOCAL_Y_RANGE_M
+        ball_x = -x_limit + 2 * x_limit * draws[:, 3]
+        ball_y = y_min + (y_max - y_min) * draws[:, 4]
+        cosine, sine = np.cos(yaw), np.sin(yaw)
+        rotation = np.stack((cosine, -sine, sine, cosine), axis=1).reshape(-1, 2, 2)
+
+        sugar, cracker = (
+            rules.YCB01_SUGAR_HALF_EXTENTS_M,
+            rules.YCB01_CRACKER_HALF_EXTENTS_M,
+        )
+        radius = rules.YCB01_BALL_RADIUS_M
+        half_width = 0.5 * rules.YCB01_GATE_WIDTH_M
+        poses = np.zeros((len(draws), 4, 7), dtype=np.float64)
+        poses[:, 0, :2] = center - rotation[:, :, 0] * (half_width + sugar[0])
+        poses[:, 1, :2] = center + rotation[:, :, 0] * (half_width + cracker[0])
+        ball_local = np.stack((ball_x, ball_y), axis=1)
+        poses[:, 2, :2] = center + (rotation @ ball_local[:, :, None])[:, :, 0]
+        poses[:, 3, :2] = center
+        poses[:, :, 2] = table_top_z + np.array([sugar[2], cracker[2], radius, 0.0])
+        poses[:, :, 3] = np.cos(0.5 * yaw)[:, None]
+        poses[:, :, 6] = np.sin(0.5 * yaw)[:, None]
+        poses[:, 2, 3] = 1.0
+        poses[:, 2, 6] = 0.0
+
+        # HandsOn tests object centres against the camera bounds and full
+        # rotated footprints against the authored table bounds.
+        half_extents = np.empty((len(draws), 3, 2))
+        half_extents[:, :2] = (
+            np.abs(rotation) @ np.stack((sugar[:2], cracker[:2]), axis=1)
+        ).transpose(0, 2, 1)
+        half_extents[:, 2] = radius
+        xy = poses[:, :3, :2]
+        lower, upper = rules.YCB01_CAMERA_XY_BOUNDS
+        inside = (
+            (xy >= lower)
+            & (xy <= upper)
+            & (xy - half_extents >= [-0.55, -0.80])
+            & (xy + half_extents <= [0.25, 0.80])
+        )
+        valid = inside.all(axis=(1, 2)) & (
+            ball_y <= -(radius + rules.YCB01_START_SIDE_MARGIN_M)
+        )
+        return poses, valid
 
     @staticmethod
     def _gate_axes(frame: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

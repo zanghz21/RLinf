@@ -825,6 +825,85 @@ def test_config_needs_grpo_envs_to_stop_trajectories_at_their_first_done():
         validate_env_training_cfg(cfg, layout, stage_num=1, actor_world_size=2)
 
 
+def test_handson_layout_random_state_matches_numpy_across_twists():
+    from rlinf.envs.sim.handson.layout_rng import LayoutRandomState
+
+    seeds = np.array([0, 73, 73, 2**32 - 1], dtype=np.uint32)
+    streams = [np.random.RandomState(seed) for seed in seeds]
+    batch = LayoutRandomState(seeds)
+    for count in (1, 700):
+        expected = np.stack([stream.random_sample(count) for stream in streams])
+        np.testing.assert_array_equal(batch.random_sample(count), expected)
+
+
+def test_handson_batched_layouts_match_seeded_native_resets():
+    pytest.importorskip("handson")
+    from handson.sim.isaaclab import ycb01_semantics as rules
+
+    from rlinf.envs.sim.handson.parallel_task import ParallelT34Task
+
+    # The first proposal for seed 4461692 places the ball outside the camera.
+    seeds = np.array([4461692, 73, 73, 0, 2**32 - 1], dtype=np.uint32)
+    table_z = 0.947
+    points = np.zeros((len(seeds), 1, 3))
+    expected = []
+    for row, seed in enumerate(seeds):
+        rng = np.random.RandomState(seed)
+        rng.uniform(0, 0)  # Native table-height draw.
+        layout = rules.sample_ycb01_layout(rng, randomize=True, table_top_z=table_z)
+        if row in (1, 3):
+            points[row, 0] = layout[rules.YCB01_BALL_NAME][:3]
+            while (
+                np.linalg.norm(points[row, 0] - layout[rules.YCB01_BALL_NAME][:3])
+                < 0.075
+            ):
+                layout = rules.sample_ycb01_layout(
+                    rng, randomize=True, table_top_z=table_z
+                )
+        expected.append(layout)
+
+    batch = ParallelT34Task(len(seeds), "cpu")
+    layouts = batch.sample_layout(seeds, table_z, points)
+    selected = np.array([4, 1, 0])
+    partial = batch.sample_layout(
+        seeds[selected], table_z, torch.from_numpy(points[selected])
+    )
+    assert layouts.keys() == expected[0].keys()
+    for name, poses in layouts.items():
+        assert poses.dtype == torch.float64
+        np.testing.assert_allclose(
+            poses, np.stack([row[name] for row in expected]), atol=2e-15, rtol=0
+        )
+        torch.testing.assert_close(partial[name], poses[selected], rtol=0, atol=0)
+
+
+def test_handson_layout_accepts_last_robot_clear_attempt():
+    pytest.importorskip("handson")
+    from handson.sim.isaaclab import ycb01_semantics as rules
+
+    from rlinf.envs.sim.handson.parallel_task import ParallelT34Task
+
+    seed = 73
+    rng = np.random.RandomState(seed)
+    rng.uniform(0, 0)
+    candidates = [
+        rules.sample_ycb01_layout(rng, randomize=True, table_top_z=0.89)
+        for _ in range(64)
+    ]
+    balls = np.stack([layout[rules.YCB01_BALL_NAME][:3] for layout in candidates])
+    # Place a hand point just inside each rejected ball's clearance radius,
+    # on the side opposite the final ball. Only proposal 64 can be accepted.
+    away = balls[:-1] - balls[-1]
+    points = balls[:-1] + 0.07499 * away / np.linalg.norm(away, axis=1, keepdims=True)
+    batch = ParallelT34Task(1, "cpu")
+    layouts = batch.sample_layout([seed], 0.89, points)
+    for name, expected in candidates[-1].items():
+        np.testing.assert_allclose(layouts[name][0], expected, atol=2e-15, rtol=0)
+
+    with pytest.raises(RuntimeError, match="73"):
+        batch.sample_layout([seed], 0.89, np.vstack((points, balls[-1])))
+
+
 def test_handson_batched_events_match_original_substep_checker():
     pytest.importorskip("handson")
     from handson.sim.isaaclab import ycb01_semantics as rules
