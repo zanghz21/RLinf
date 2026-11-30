@@ -44,8 +44,8 @@ class InsertDelay(gym.Wrapper):
         self.delays: list[float] = []
         self._pending_delay = 0.0
 
-    def step(self, action):
-        obs, reward, terminated, truncated, info = self.env.step(action)
+    def step(self, action, **kwargs):
+        obs, reward, terminated, truncated, info = self.env.step(action, **kwargs)
         self.sample_delay()
         return obs, reward, terminated, truncated, info
 

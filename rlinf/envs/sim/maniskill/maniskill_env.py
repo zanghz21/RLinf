@@ -26,6 +26,7 @@ from omegaconf import open_dict
 from omegaconf.omegaconf import OmegaConf
 
 from rlinf.envs.sim.maniskill.utils import allow_pci_render_backend
+from rlinf.envs.utils import StepCallback
 
 __all__ = ["ManiskillEnv"]
 
@@ -45,6 +46,8 @@ def extract_termination_from_info(info, num_envs, device):
 
 
 class ManiskillEnv(gym.Env):
+    supports_step_callback = True
+
     def __init__(
         self,
         cfg,
@@ -296,8 +299,13 @@ class ManiskillEnv(gym.Env):
         return extracted_obs, infos
 
     def step(
-        self, actions: Union[Array, dict] = None, auto_reset=True
+        self,
+        actions: Union[Array, dict] = None,
+        auto_reset=True,
+        *,
+        on_step: StepCallback | None = None,
     ) -> tuple[Array, Array, Array, Array, dict]:
+        """Step the batch and pass obs, reward, termination and info to on_step before reset."""
         if isinstance(actions, torch.Tensor):
             actions = actions.to(self.device)
         raw_obs, _reward, terminations, truncations, infos = self.env.step(actions)
@@ -320,12 +328,17 @@ class ManiskillEnv(gym.Env):
 
         dones = torch.logical_or(terminations, truncations)
 
+        if on_step is not None:
+            on_step(extracted_obs, step_reward, terminations, infos)
         _auto_reset = auto_reset and self.auto_reset
         if dones.any() and _auto_reset:
             extracted_obs, infos = self._handle_auto_reset(dones, extracted_obs, infos)
         return extracted_obs, step_reward, terminations, truncations, infos
 
-    def chunk_step(self, chunk_actions):
+    def chunk_step(
+        self, chunk_actions: Array, *, on_step: StepCallback | None = None
+    ) -> tuple[list[dict], torch.Tensor, torch.Tensor, torch.Tensor, list[dict]]:
+        """Step an action chunk, calling on_step after each action and before any reset."""
         # chunk_actions: [num_envs, chunk_step, action_dim]
         chunk_size = chunk_actions.shape[1]
         obs_list = []
@@ -336,7 +349,7 @@ class ManiskillEnv(gym.Env):
         for i in range(chunk_size):
             actions = chunk_actions[:, i]
             extracted_obs, step_reward, terminations, truncations, infos = self.step(
-                actions, auto_reset=False
+                actions, auto_reset=False, on_step=on_step
             )
             obs_list.append(extracted_obs)
             infos_list.append(infos)

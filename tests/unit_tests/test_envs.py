@@ -150,6 +150,18 @@ def test_handson_preserves_terminal_observations_and_native_success(monkeypatch)
         assert episode["success_once"].tolist() == [True, False]
         assert episode["episode_len"].tolist() == [1, 2]
         assert episode["return"].tolist() == [0.25, 0.5]
+
+        obs, _, term, _, info = env.step(action[:, 0], auto_reset=False)
+        assert term.tolist() == [True, False]
+        assert obs["states"][:, 0].tolist() == [1, 1]
+        assert "final_observation" not in info
+        obs, reward, term, trunc, info = env.step(action[:, 1])
+        assert term.tolist() == [True, False]
+        assert trunc.tolist() == [False, True]
+        assert reward.tolist() == [0, 0.25]
+        assert info["valid_action_mask"].tolist() == [[False], [True]]
+        assert info["final_observation"]["states"][:, 0].tolist() == [1, 2]
+        assert obs["states"].count_nonzero() == 0
     finally:
         env.close()
 

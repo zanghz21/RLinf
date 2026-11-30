@@ -14,4 +14,8 @@ max_steps_per_rollout_epoch: 256
 max_episode_steps: 1044  # HandsOn's 3 x demonstration P75 budget at 30 Hz.
 video_cfg:
   save_video: false
+  per_env: true
+  info_on_video: false
+  width: 320
+  height: 240
   video_base_dir: ${runner.logger.log_path}/video

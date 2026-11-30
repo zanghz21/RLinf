@@ -6211,6 +6211,120 @@ def test_record_video_skips_frames_a_chunk_did_not_render(tmp_path):
     assert np.all(env.render_images[0] == 7)
 
 
+@pytest.mark.parametrize("per_env", [False, True])
+@pytest.mark.parametrize("use_chunk", [False, True])
+@pytest.mark.parametrize("with_delay", [False, True])
+def test_handson_record_video_captures_steps_before_reset(
+    tmp_path, monkeypatch, per_env, use_chunk, with_delay
+):
+    import imageio.v2 as imageio
+
+    from rlinf.envs.sim.handson import handson_env
+    from rlinf.envs.wrappers.insert_delay import InsertDelay
+    from rlinf.envs.wrappers.record_video import RecordVideo
+
+    class KitWorker:
+        """Stand-in for the external Kit subprocess's batched state and RGB."""
+
+        is_closed = False
+
+        def __init__(self, factory, context):
+            assert factory.keywords["video_size"] == (16, 16)
+            self.steps = np.zeros(2, dtype=int)
+            self.render_count = 0
+
+        def reset(self, ids, seeds):
+            self.steps[ids] = 0
+            return np.zeros((len(ids), 55), dtype=np.float32), {}
+
+        def send(self, _actions):
+            self.steps += 1
+
+        def recv(self):
+            done = np.array([self.steps[0] == 2, False])
+            return (
+                np.broadcast_to(self.steps[:, None], (2, 55)),
+                np.zeros(2),
+                done,
+                np.zeros(2, dtype=bool),
+                {"success": done},
+            )
+
+        def render(self):
+            self.render_count += 1
+            values = np.array([20, 200]) + np.array([30, -35]) * self.steps
+            return np.broadcast_to(values[:, None, None, None], (2, 16, 16, 3)).astype(
+                np.uint8
+            )
+
+        def close(self):
+            self.is_closed = True
+
+    monkeypatch.setattr(handson_env, "SubprocEnvWorker", KitWorker)
+    cfg = OmegaConf.create(
+        {
+            "seed": 42,
+            "auto_reset": True,
+            "ignore_terminations": False,
+            "max_episode_steps": 10,
+            "init_params": {},
+            "video_cfg": {
+                "save_video": True,
+                "per_env": per_env,
+                "width": 16,
+                "height": 16,
+                "video_base_dir": str(tmp_path),
+                "info_on_video": False,
+            },
+        }
+    )
+    handson = handson_env.HandsOnEnv(cfg, 2, 0, 1, None)
+    wrapped = (
+        InsertDelay(handson, {"type": "constant", "delay": 0})
+        if with_delay
+        else handson
+    )
+    env = RecordVideo(wrapped, cfg.video_cfg)
+    try:
+        initial, _ = env.reset()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            actions = np.zeros((2, 2, 52), np.float32)
+            if use_chunk:
+                obs, _, _, _, infos = env.chunk_step(actions)
+                info = infos[-1]
+            else:
+                first, *_ = env.step(actions[:, 0])
+                second, _, _, _, info = env.step(actions[:, 1])
+                obs = [first, second]
+        final = info["final_observation"]
+        assert all(set(state) == {"states"} for state in (initial, *obs, final))
+        assert obs[-1]["states"][:, 0].tolist() == [0, 2]
+        assert final["states"][:, 0].tolist() == [2, 2]
+        assert handson.env.render_count == (3 if per_env else 4)
+        env.flush_video("eval")
+        directory = tmp_path / "seed_42" / "eval"
+        expected = ([20, 50, 80], [200, 165, 130])
+        if per_env:
+            for env_id, colors in enumerate(expected):
+                with imageio.get_reader(
+                    directory / f"env_{env_id:04d}" / "0.mp4"
+                ) as reader:
+                    np.testing.assert_allclose(
+                        [frame.mean() for frame in reader], colors, atol=3
+                    )
+        else:
+            with imageio.get_reader(directory / "0.mp4") as reader:
+                colors = [
+                    (frame[:, :16].mean(), frame[:, 16:].mean()) for frame in reader
+                ]
+            np.testing.assert_allclose(
+                colors, [(20, 200), (50, 165), (80, 130), (20, 130)], atol=3
+            )
+    finally:
+        env.close()
+
+
 class _RecordingScene:
     """Stand-in for a SAPIEN scene that records the cameras it is asked for."""
 

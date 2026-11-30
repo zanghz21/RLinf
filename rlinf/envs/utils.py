@@ -20,6 +20,8 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFont
 
+StepCallback = Callable[[dict, torch.Tensor, torch.Tensor, dict], None]
+
 
 class RolloutInfoReceiver(Protocol):
     """Optional environment capability for policy routing feedback."""

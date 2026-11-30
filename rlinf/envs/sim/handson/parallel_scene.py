@@ -25,14 +25,48 @@ import torch
 DEFAULT_ASSET_DIR = Path("~/.cache/rlinf/handson/t34")
 
 
-def _grid_origins(num_envs: int) -> np.ndarray:
+def _grid_origins(num_envs: int, recording: bool) -> np.ndarray:
     width = math.ceil(math.sqrt(num_envs))
     ids = np.arange(num_envs)
     axis = np.arange(width)
     axis[(width + 1) // 2 :] -= width
     # Keep the physics grid near zero to limit world-coordinate rounding.
-    axis = axis * (4.0 / width)
+    # Recording needs space between visible workbenches and robot arms.
+    axis = axis * (2.0 if recording else 4.0 / width)
     return np.column_stack((axis[ids % width], axis[ids // width], np.zeros_like(ids)))
+
+
+def _create_tiled_camera(stage, origins, video_size):
+    import carb
+    from isaaclab.sensors import TiledCamera, TiledCameraCfg
+    from isaaclab.sim import PinholeCameraCfg
+    from pxr import Gf, UsdGeom, UsdLux
+
+    light = UsdLux.DomeLight.Define(stage, "/T34VideoFill")
+    light.CreateIntensityAttr(750.0)
+    carb.settings.get_settings().set("/rtx/rendermode", "RayTracedLighting")
+
+    for env_id, origin in enumerate(origins):
+        rig = UsdGeom.Xform.Define(stage, f"/T34Cameras/env_{env_id:05d}")
+        eye = Gf.Vec3d(*(origin + [-0.17, -0.52, 1.78]))
+        target = Gf.Vec3d(*(origin + [-0.27, 0.015, 0.89]))
+        look_at = Gf.Matrix4d().SetLookAt(eye, target, Gf.Vec3d(0, 0, 1))
+        rig.AddTransformOp().Set(look_at.GetInverse())
+    width, height = video_size
+    return TiledCamera(
+        TiledCameraCfg(
+            prim_path="/T34Cameras/env_.*/Camera",
+            offset=TiledCameraCfg.OffsetCfg(convention="opengl"),
+            spawn=PinholeCameraCfg(
+                focal_length=22.0,
+                horizontal_aperture=21.0,
+                clipping_range=(0.04, 5.0),
+            ),
+            width=width,
+            height=height,
+            data_types=["rgb"],
+        )
+    )
 
 
 class T34ParallelScene:
@@ -44,6 +78,7 @@ class T34ParallelScene:
         device: str = "cuda:0",
         *,
         asset_dir: str | Path | None = None,
+        video_size: tuple[int, int] | None = None,
     ) -> None:
         from isaaclab.app import AppLauncher
 
@@ -77,18 +112,21 @@ class T34ParallelScene:
         self.table_top_z = metadata["table_top_z"]
         self.reset_hand_points = np.asarray(metadata["reset_hand_points"])
         self.robot_config = metadata["robots"]
+        self._video_started = False
         self._sim = None
         os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
-        self._app = AppLauncher(headless=True, device=device).app
+        self._app = AppLauncher(
+            headless=True, enable_cameras=video_size is not None, device=device
+        ).app
         try:
-            self._load_workcells(bundle, metadata["physics"])
+            self._load_workcells(bundle, metadata["physics"], video_size)
             self._bind_articulations()
             self._bind_bodies_and_contacts(metadata)
         except BaseException:
             self.close()
             raise
 
-    def _load_workcells(self, bundle: Path, physics: dict) -> None:
+    def _load_workcells(self, bundle: Path, physics: dict, video_size) -> None:
         import omni.usd
         from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
         from isaaclab.sim import (
@@ -116,7 +154,7 @@ class T34ParallelScene:
                 filter_collisions=False,
             )
         )
-        positions = _grid_origins(self.num_envs)
+        positions = _grid_origins(self.num_envs, video_size is not None)
         scene.cloner.get_clone_transforms(self.num_envs, position_offsets=positions)
         stage.GetPrimAtPath(scene.env_prim_paths[0]).GetReferences().AddReference(
             str(bundle / "workcell.usdc")
@@ -127,6 +165,9 @@ class T34ParallelScene:
         scene.filter_collisions(global_prim_paths=["/World/ground"])
         self.roots = scene.env_prim_paths
         self.origins = scene.env_origins
+        self._video_camera = (
+            _create_tiled_camera(stage, positions, video_size) if video_size else None
+        )
         self._sim.reset()
         self._physics_view = self._sim.physics_sim_view
 
@@ -230,6 +271,19 @@ class T34ParallelScene:
 
     def step_physics(self):
         self._sim.step(render=False)
+
+    def render(self) -> np.ndarray:
+        """Read one batched RGB frame without advancing physics."""
+        camera = self._video_camera
+        if camera is None:
+            raise RuntimeError("T34 rendering requires video_cfg.save_video=true")
+        if not self._video_started:
+            for _ in range(8):
+                self._sim.render()
+            self._video_started = True
+        self._sim.render()
+        camera.update(self.control_dt)
+        return camera.data.output["rgb"].cpu().numpy()
 
     def contact_forces(self):
         def total(view):

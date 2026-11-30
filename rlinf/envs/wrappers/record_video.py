@@ -13,9 +13,10 @@
 # limitations under the License.
 
 import numbers
-import os
 import warnings
-from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Optional
 
 import gymnasium as gym
@@ -27,7 +28,7 @@ try:
 except ImportError:
     torch = None
 
-from rlinf.envs.utils import put_info_on_image, tile_images
+from rlinf.envs.utils import get_env_attr, put_info_on_image, tile_images
 
 
 class RecordVideo(gym.Wrapper):
@@ -35,13 +36,12 @@ class RecordVideo(gym.Wrapper):
     A general video recording wrapper that owns the recording logic.
 
     ``RecordVideo`` centralizes frame collection and MP4 writing for both regular
-    stepping and chunked stepping APIs. Frames are buffered in memory and flushed
-    asynchronously to avoid blocking environment interaction.
+    stepping and chunked stepping APIs. The default mode buffers tiled frames.
+    Per-environment recording streams each view to its own MP4 encoder.
 
     The wrapper supports multiple observation image layouts (single frame, batched
-    frames, and temporal batches). For ``chunk_step()``, it correctly handles the
-    terminal-to-reset transition by recording terminal observations (for the last
-    step in the chunk) and then appending the corresponding reset observations.
+    frames, and temporal batches). Environments with ``supports_step_callback``
+    let the wrapper capture each step before the next action or auto-reset.
 
     When ``video_cfg.info_on_video`` is enabled, per-frame text metadata is drawn
     through ``put_info_on_image()``. The overlay always includes reward and
@@ -55,6 +55,7 @@ class RecordVideo(gym.Wrapper):
             optionally provide ``num_envs`` and metadata for FPS inference.
         video_cfg: Video configuration object/dict. Common fields:
             ``video_base_dir`` (output directory root),
+            ``per_env`` (write a video per environment for the rollout),
             ``fps`` (optional FPS override),
             ``info_on_video`` (whether to render overlay text),
             ``extra_info_on_video`` (list of ``info`` keys to render).
@@ -75,9 +76,14 @@ class RecordVideo(gym.Wrapper):
         self.video_cfg = video_cfg
         self.render_images: list[np.ndarray] = []
         self.video_cnt = 0
-        self._num_envs = getattr(env, "num_envs", 1)
-        self._executor = ThreadPoolExecutor(max_workers=1)
-        self._save_futures: list[Future] = []
+        self._num_envs = get_env_attr(env, "num_envs", 1)
+        self._supports_step_callback = (
+            get_env_attr(env, "supports_step_callback") is True
+        )
+        self._per_env = video_cfg.get("per_env", False)
+        self._stream_stack = ExitStack()
+        self._stream_dir: TemporaryDirectory | None = None
+        self._stream_writers = []
 
         if fps is not None:
             self._fps = fps
@@ -115,8 +121,9 @@ class RecordVideo(gym.Wrapper):
 
     def _get_image_from_dict(self, obs: dict) -> Optional[Any]:
         """Pick the best image field from an observation dict."""
-        if hasattr(self.env, "capture_image"):
-            return self.env.capture_image()
+        capture_image = get_env_attr(self.env, "capture_image")
+        if capture_image is not None:
+            return capture_image()
         for key in ("main_images", "images", "rgb", "full_image", "main_image"):
             if key in obs and obs[key] is not None:
                 return obs[key]
@@ -324,12 +331,34 @@ class RecordVideo(gym.Wrapper):
                 )
                 for env_id, img in enumerate(images)
             ]
-        if len(images) > 1:
+        if self._per_env:
+            self._append_per_env(images)
+        elif len(images) > 1:
             nrows = int(np.sqrt(len(images)))
             full_image = tile_images(images, nrows=nrows)
             self.render_images.append(full_image)
         else:
             self.render_images.append(images[0])
+
+    def _append_per_env(self, images: list[np.ndarray]) -> None:
+        if len(images) != self._num_envs:
+            raise ValueError(
+                f"Expected {self._num_envs} video frames, got {len(images)}"
+            )
+        if self._stream_dir is None:
+            base_dir = Path(self.video_cfg.video_base_dir)
+            base_dir.mkdir(parents=True, exist_ok=True)
+            self._stream_dir = TemporaryDirectory(prefix=".recording-", dir=base_dir)
+            for env_id in range(self._num_envs):
+                writer = imageio.get_writer(
+                    Path(self._stream_dir.name) / f"{env_id}.mp4",
+                    fps=self._fps,
+                    ffmpeg_params=["-threads", "1"],
+                )
+                self._stream_stack.callback(writer.close)
+                self._stream_writers.append(writer)
+        for writer, frame in zip(self._stream_writers, images, strict=True):
+            writer.append_data(frame)
 
     def add_new_frames(
         self,
@@ -337,14 +366,17 @@ class RecordVideo(gym.Wrapper):
         infos: Optional[Any] = None,
         rewards: Optional[Any] = None,
         terminations: Optional[Any] = None,
+        *,
+        optional: bool = False,
     ):
         """Extract frames from obs and append to the buffer."""
         frames = self._extract_frame_batches(obs)
         if not frames:
-            warnings.warn(
-                f"Failed to extract images from obs, obs type: {type(obs)}, obs keys: "
-                f"{list(obs.keys()) if isinstance(obs, dict) else 'N/A'}"
-            )
+            if not optional:
+                warnings.warn(
+                    f"Failed to extract images from obs, obs type: {type(obs)}, obs keys: "
+                    f"{list(obs.keys()) if isinstance(obs, dict) else 'N/A'}"
+                )
             return
 
         if isinstance(infos, (list, tuple)):
@@ -364,13 +396,23 @@ class RecordVideo(gym.Wrapper):
 
     def step(self, action):
         """Step env and record the resulting frame."""
+        if self._supports_step_callback:
+            result = self.env.step(action, on_step=self._record_step)
+            self._record_auto_reset_frame(result[0], result[4])
+            return result
+
         obs, reward, terminated, truncated, info = self.env.step(action)
         terminations = (
             info.get("terminations", terminated)
             if isinstance(info, dict)
             else terminated
         )
-        self.add_new_frames(obs, info, reward, terminations)
+        if self._per_env:
+            self.record_video_in_result(
+                ([obs], reward, terminations, truncated, [info])
+            )
+        else:
+            self.add_new_frames(obs, info, reward, terminations)
         return obs, reward, terminated, truncated, info
 
     def record_video_in_result(self, result) -> None:
@@ -419,61 +461,70 @@ class RecordVideo(gym.Wrapper):
                 reset_obs = obs_list[-1]
                 obs_main = list(obs_list)
                 obs_main[-1] = final_obs
-                infos_main = (
-                    list(infos_list)
-                    if isinstance(infos_list, (list, tuple))
-                    else infos_list
-                )
-                self.add_new_frames(obs_main, infos_main, rewards, terminations)
-                self.add_new_frames(reset_obs, None)
+                self.add_new_frames(obs_main, infos_list, rewards, terminations)
+                if not self._per_env:
+                    # Capture hooks can have no frame queued for the auto-reset.
+                    self.add_new_frames(
+                        reset_obs, optional=hasattr(self.env, "capture_image")
+                    )
             else:
                 self.add_new_frames(obs_list, infos_list, rewards, terminations)
 
     def chunk_step(self, *args, **kwargs):
         """Step a chunk and record all frames from the chunk."""
+        if self._supports_step_callback:
+            result = self.env.chunk_step(*args, on_step=self._record_step, **kwargs)
+            self._record_auto_reset_frame(result[0][-1], result[4][-1])
+            return result
+
         result = self.env.chunk_step(*args, **kwargs)
         self.record_video_in_result(result)
         return result
 
-    def flush_video(self, video_sub_dir: Optional[str] = None):
-        """Write buffered frames to an MP4 file.
+    def _record_step(self, obs: dict, reward: Any, terminated: Any, info: dict) -> None:
+        self.add_new_frames(obs, info, reward, info.get("terminations", terminated))
 
-        The encode happens on the background thread pool, but we wait for the
-        just-submitted write to complete before returning. The wait is required
-        so the MP4 has a finalized ``moov`` atom on disk: ``imageio`` only writes
-        it during ``writer.close()``, and the pool's worker threads are daemon
-        threads that get killed mid-task at interpreter exit (no ``atexit``
-        handler is run under Ray actor shutdown either). Without this wait,
-        eval videos end at ``mdat`` and no player can open them.
-        """
-        if not self.render_images:
+    def _record_auto_reset_frame(self, obs: dict, info: dict) -> None:
+        if not self._per_env and (
+            info.get("final_observation") is not None
+            or info.get("final_obs") is not None
+        ):
+            self.add_new_frames(obs)
+
+    def flush_video(self, video_sub_dir: Optional[str] = None):
+        """Finalize MP4 files before rollout continues or the worker exits."""
+        if not self.render_images and self._stream_dir is None:
             return
 
-        output_dir = os.path.join(
-            self.video_cfg.video_base_dir, f"seed_{self.env.seed}"
-        )
+        seed = get_env_attr(self.env, "seed")
+        output_dir = Path(self.video_cfg.video_base_dir) / f"seed_{seed}"
         if video_sub_dir is not None:
-            output_dir = os.path.join(output_dir, f"{video_sub_dir}")
+            output_dir /= video_sub_dir
 
-        os.makedirs(output_dir, exist_ok=True)
-        mp4_path = os.path.join(output_dir, f"{self.video_cnt}.mp4")
-        frames = list(self.render_images)
-        self.render_images = []
+        output_dir.mkdir(parents=True, exist_ok=True)
+        if self._stream_dir is not None:
+            self._flush_per_env(output_dir)
+        else:
+            frames, self.render_images = self.render_images, []
+            self._save_video(frames, output_dir / f"{self.video_cnt}.mp4")
         self.video_cnt += 1
-        future = self._submit_save(frames, mp4_path)
-        # Block until the encode + writer.close() returns so the MP4 is valid
-        # on disk before the rollout loop continues (or the process exits).
-        future.result()
 
-    def _submit_save(self, frames: list[np.ndarray], mp4_path: str) -> Future:
-        """Submit a background job to save the video, return its Future."""
-        self._prune_futures()
-        future = self._executor.submit(self._save_video, frames, mp4_path)
-        self._save_futures.append(future)
-        return future
+    def _flush_per_env(self, output_dir: Path) -> None:
+        try:
+            self._stream_stack.close()
+            for env_id in range(self._num_envs):
+                env_dir = output_dir / f"env_{env_id:04d}"
+                env_dir.mkdir(exist_ok=True)
+                (Path(self._stream_dir.name) / f"{env_id}.mp4").replace(
+                    env_dir / f"{self.video_cnt}.mp4"
+                )
+        finally:
+            self._stream_dir.cleanup()
+            self._stream_dir = None
+            self._stream_writers.clear()
 
-    def _save_video(self, frames: list[np.ndarray], mp4_path: str) -> None:
-        """Save frames to disk (runs in background)."""
+    def _save_video(self, frames: list[np.ndarray], mp4_path: Path) -> None:
+        """Encode a buffered video and close its writer."""
         video_writer = None
         try:
             video_writer = imageio.get_writer(mp4_path, fps=self._fps)
@@ -485,15 +536,14 @@ class RecordVideo(gym.Wrapper):
             if video_writer is not None:
                 video_writer.close()
 
-    def _prune_futures(self) -> None:
-        """Remove finished futures to avoid unbounded growth."""
-        self._save_futures = [f for f in self._save_futures if not f.done()]
-
     def close(self):
-        """Wait for pending video writes before closing."""
-        self._executor.shutdown(wait=True)
-        self._save_futures = []
-        return super().close()
+        """Finalize any open video streams and close the environment."""
+        try:
+            if self._per_env:
+                self.flush_video()
+        finally:
+            result = super().close()
+        return result
 
     def update_reset_state_ids(self):
         if hasattr(self.env, "update_reset_state_ids"):

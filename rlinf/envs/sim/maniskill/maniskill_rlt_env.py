@@ -85,6 +85,8 @@ def _extract_termination_from_info(info, num_envs, device, fallback=None):
 class ManiskillRLTEnv(ManiskillEnv):
     """ManiSkill env with peg-insertion RLT policy switching."""
 
+    supports_step_callback = False
+
     _RLT_REQUIRED_INFO_KEYS = (
         "consecutive_grasp_current",
         "success_current",

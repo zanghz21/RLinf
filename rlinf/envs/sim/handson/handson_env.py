@@ -21,12 +21,15 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.envs.sim.handson.batch_task import HandsOnBatchTask
-from rlinf.envs.utils import valid_action_mask_from_counts
+from rlinf.envs.utils import StepCallback, valid_action_mask_from_counts
 from rlinf.envs.venv import SubprocEnvWorker
 
 
 class HandsOnEnv(gym.Env):
     """Run one GPU PhysX world per rollout worker, with indexed T34 resets."""
+
+    metadata = {"render_fps": 30}
+    supports_step_callback = True
 
     def __init__(
         self,
@@ -39,6 +42,7 @@ class HandsOnEnv(gym.Env):
         super().__init__()
         self.cfg = cfg
         self.num_envs = num_envs
+        self.seed = cfg.seed + seed_offset
         self.auto_reset = cfg.auto_reset
         if cfg.ignore_terminations:
             raise ValueError(
@@ -56,6 +60,8 @@ class HandsOnEnv(gym.Env):
         self.update_reset_state_ids()
 
         init = OmegaConf.to_container(cfg.init_params, resolve=True)
+        if cfg.video_cfg.save_video:
+            init["video_size"] = (cfg.video_cfg.width, cfg.video_cfg.height)
         factory = partial(
             HandsOnBatchTask,
             num_envs=num_envs,
@@ -74,7 +80,13 @@ class HandsOnEnv(gym.Env):
         self, env_idx: np.ndarray | None = None
     ) -> tuple[dict[str, torch.Tensor], dict]:
         """Reset selected scenes and return a snapshot of the full batch."""
-        ids = self._ids if env_idx is None else env_idx
+        return self._reset_indices(self._ids if env_idx is None else env_idx), {}
+
+    def capture_image(self) -> np.ndarray:
+        """Render batched RGB images of the current scenes."""
+        return self.env.render()
+
+    def _reset_indices(self, ids: np.ndarray) -> dict[str, torch.Tensor]:
         if self.cfg.get("use_fixed_reset_state_ids", False):
             seeds = self._reset_seeds[ids]
         else:
@@ -86,10 +98,26 @@ class HandsOnEnv(gym.Env):
         self._terminated[ids] = False
         self._truncated[ids] = False
         self.is_start = False
-        return {"states": torch.from_numpy(self._states.copy())}, {}
+        return {"states": torch.from_numpy(self._states.copy())}
 
-    def _step(self, actions: np.ndarray) -> tuple[dict, torch.Tensor, dict]:
-        ids = self._ids[~(self._terminated | self._truncated)]
+    def step(
+        self,
+        actions: np.ndarray | torch.Tensor,
+        *,
+        auto_reset: bool = True,
+        on_step: StepCallback | None = None,
+    ) -> tuple[dict, torch.Tensor, torch.Tensor, torch.Tensor, dict]:
+        """Step active scenes and call on_step with their results before auto-reset."""
+        if isinstance(actions, torch.Tensor):
+            actions = actions.detach().float().cpu().numpy()
+        actions = np.asarray(actions)
+        if actions.shape != (self.num_envs, 52):
+            raise ValueError(
+                f"Expected actions [{self.num_envs}, 52], got {actions.shape}."
+            )
+
+        active = ~(self._terminated | self._truncated)
+        ids = self._ids[active]
         rewards = np.zeros(self.num_envs, dtype=np.float32)
         if ids.size:
             self.env.send(actions)
@@ -107,19 +135,26 @@ class HandsOnEnv(gym.Env):
             "episode_len": torch.from_numpy(self._elapsed.copy()),
         }
         obs = {"states": torch.from_numpy(self._states.copy())}
-        return obs, torch.from_numpy(rewards), {"episode": metrics}
-
-    def step(
-        self, actions: np.ndarray | torch.Tensor
-    ) -> tuple[dict, torch.Tensor, torch.Tensor, torch.Tensor, dict]:
-        """Execute one action per scene and return RLinf batch tensors."""
-        obs, reward, term, trunc, info = self.chunk_step(actions[:, None, :])
-        return obs[0], reward[:, 0], term[:, 0], trunc[:, 0], info[0]
+        reward = torch.from_numpy(rewards)
+        terminations = torch.from_numpy(self._terminated.copy())
+        truncations = torch.from_numpy(self._truncated.copy())
+        info = {"episode": metrics}
+        if on_step is not None:
+            on_step(obs, reward, terminations, info)
+        if auto_reset and self.auto_reset:
+            done = terminations | truncations
+            if done.any():
+                obs, info = self._handle_auto_reset(done, obs, info)
+        info["valid_action_mask"] = torch.from_numpy(active[:, None])
+        return obs, reward, terminations, truncations, info
 
     def chunk_step(
-        self, chunk_actions: np.ndarray | torch.Tensor
+        self,
+        chunk_actions: np.ndarray | torch.Tensor,
+        *,
+        on_step: StepCallback | None = None,
     ) -> tuple[list[dict], torch.Tensor, torch.Tensor, torch.Tensor, list[dict]]:
-        """Step active scenes and preserve their final observations for bootstrapping."""
+        """Step an action chunk, calling on_step after each action and before any reset."""
         if isinstance(chunk_actions, torch.Tensor):
             chunk_actions = chunk_actions.detach().float().cpu().numpy()
         actions = np.asarray(chunk_actions)
@@ -139,25 +174,21 @@ class HandsOnEnv(gym.Env):
         truncations = torch.zeros_like(terminations)
         counts = np.zeros(self.num_envs, dtype=np.int64)
         for i in range(size):
-            counts += ~(self._terminated | self._truncated)
-            obs, reward, info = self._step(actions[:, i])
+            obs, reward, terminated, truncated, info = self.step(
+                actions[:, i], auto_reset=False, on_step=on_step
+            )
+            counts += info.pop("valid_action_mask").numpy()[:, 0]
             observations.append(obs)
             rewards.append(reward)
             infos.append(info)
-            terminations[:, i] = torch.from_numpy(self._terminated)
-            truncations[:, i] = torch.from_numpy(self._truncated)
+            terminations[:, i] = terminated
+            truncations[:, i] = truncated
 
-        done = self._terminated | self._truncated
+        done = terminations[:, -1] | truncations[:, -1]
         if self.auto_reset and done.any():
-            final_obs = observations[-1]
-            final_info = infos[-1]
-            observations[-1], _ = self.reset(self._ids[done])
-            infos[-1] = {
-                "final_observation": final_obs,
-                "final_info": final_info,
-                "_final_observation": torch.from_numpy(done),
-                "_final_info": torch.from_numpy(done),
-            }
+            observations[-1], infos[-1] = self._handle_auto_reset(
+                done, observations[-1], infos[-1]
+            )
             # EnvWorker consumes a single terminal observation at the chunk boundary.
             terminations[:, :-1] = False
             truncations[:, :-1] = False
@@ -169,6 +200,16 @@ class HandsOnEnv(gym.Env):
             truncations,
             infos,
         )
+
+    def _handle_auto_reset(
+        self, done: torch.Tensor, obs: dict[str, torch.Tensor], info: dict
+    ) -> tuple[dict, dict]:
+        return self._reset_indices(self._ids[done.numpy()]), {
+            "final_observation": obs,
+            "final_info": info,
+            "_final_observation": done,
+            "_final_info": done,
+        }
 
     def close(self) -> None:
         """Release the simulator process that owns this batch."""

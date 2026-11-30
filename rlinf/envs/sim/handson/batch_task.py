@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+
 import numpy as np
 import torch
 
@@ -24,6 +26,7 @@ class HandsOnBatchTask:
         num_envs: int,
         max_episode_steps: int,
         task_id: str = "t34_roll_ball_through_gate",
+        video_size: tuple[int, int] | None = None,
         scene_asset_dir: str | None = None,
     ) -> None:
         if task_id != "t34_roll_ball_through_gate":
@@ -37,7 +40,18 @@ class HandsOnBatchTask:
         from rlinf.envs.sim.handson.parallel_scene import T34ParallelScene
         from rlinf.envs.sim.handson.parallel_task import ParallelT34Task
 
-        self.scene = T34ParallelScene(num_envs, asset_dir=scene_asset_dir)
+        device = "cuda:0"
+        if video_size is not None:
+            # Kit needs the unmasked Vulkan/CUDA device list for RTX interop.
+            visible_devices = os.environ.pop("CUDA_VISIBLE_DEVICES", "0")
+            gpu = visible_devices.split(",")[0]
+            if not gpu.isdecimal():
+                raise ValueError(f"T34 video requires a numeric GPU index, got {gpu!r}")
+            device = f"cuda:{gpu}"
+
+        self.scene = T34ParallelScene(
+            num_envs, device, asset_dir=scene_asset_dir, video_size=video_size
+        )
         self.control = ParallelControl(self.scene)
         self.task = ParallelT34Task(
             num_envs,
@@ -87,3 +101,7 @@ class HandsOnBatchTask:
     def close(self) -> None:
         """Release the GPU simulation and Kit application."""
         self.scene.close()
+
+    def render(self) -> np.ndarray:
+        """Return all environment RGB images from a single RTX render product."""
+        return self.scene.render()
