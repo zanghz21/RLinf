@@ -286,14 +286,18 @@ class WorldModelEnv:
 
     def update_reset_state_ids(self):
         """Updates the reset state IDs for environment initialization."""
-        total_num_episodes = len(self.dataset)
-
-        reset_state_ids = torch.randint(
-            low=0,
-            high=total_num_episodes,
-            size=(self.num_group,),
-            generator=self._generator,
-        )
+        reset_weights = getattr(self.dataset, "reset_weights", None)
+        if reset_weights is None:
+            reset_state_ids = torch.randint(
+                len(self.dataset), (self.num_group,), generator=self._generator
+            )
+        else:
+            reset_state_ids = torch.multinomial(
+                reset_weights,
+                self.num_group,
+                replacement=True,
+                generator=self._generator,
+            )
 
         # Repeat for each environment in the group
         self.reset_state_ids = reset_state_ids.repeat_interleave(

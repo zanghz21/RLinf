@@ -140,9 +140,10 @@ env:
     reset_gripper_open: false
     enable_kir: true
     dataset:
-      root: ${oc.env:COSMOS3_PROJECT_DIR,..}/data/libero-spatial-wovr-kir
+      root: ${oc.env:COSMOS3_PROJECT_DIR,..}/data/libero-spatial-wovr-kir-multiseed
       manifest: reset-manifest.json
       keyframes: []  # Set explicitly to override the manifest.
+      kir_sampling_fraction: 0.5
     use_rel_reward: true
     reward_coef: 1.0
     success_reward_threshold: 0.5

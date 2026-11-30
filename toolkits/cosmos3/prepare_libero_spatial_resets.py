@@ -19,6 +19,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -42,6 +43,9 @@ def export_resets(
     model_cfg=None,
     action_stats_path: Path | None = None,
     kir_frame: int = 24,
+    *,
+    initial_seeds: list[int] | None = None,
+    base_dataset: Path | None = None,
 ) -> None:
     """Save two-camera observations and verify their policy inputs after readback."""
     import rlinf
@@ -63,11 +67,33 @@ def export_resets(
         policy = get_model(model_cfg).eval()
     else:
         policy = None
+    meta = root / "meta"
+    if base_dataset is None:
+        manifest = {}
+        tasks, episodes, keyframes = [], [], []
+        meta.mkdir()
+        pattern = "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet"
+        chunk_size = 1000
+    else:
+        manifest = json.loads((base_dataset / "reset-manifest.json").read_text())
+        if manifest["suite"] != "libero_spatial":
+            raise ValueError("Expected a LIBERO Spatial reset manifest")
+        shutil.copytree(base_dataset / "meta", meta)
+        shutil.copytree(base_dataset / "data", root / "data")
+        info = json.loads((meta / "info.json").read_text())
+        pattern, chunk_size = info["data_path"], info["chunks_size"]
+        tasks = [
+            json.loads(line) for line in (meta / "tasks.jsonl").read_text().splitlines()
+        ]
+        episodes, keyframes = manifest["episodes"], manifest["keyframes"]
+        for record in episodes:
+            record.setdefault("seed", manifest["seed"])
+    next_episode = max((row["episode_index"] for row in episodes), default=-1) + 1
+    existing = {
+        (row["task_index"], row["seed"], row["reset_index"]) for row in episodes
+    }
     env = LiberoEnv(cfg, 1, seed_offset=0, total_num_processes=1, worker_info=None)
     try:
-        tasks, episodes = [], []
-        meta = root / "meta"
-        meta.mkdir()
         image_type = pa.struct([("bytes", pa.binary()), ("path", pa.string())])
         schema = pa.schema(
             [
@@ -79,27 +105,38 @@ def export_resets(
                 ("cosmos_action", pa.list_(pa.float32(), 10)),
             ]
         )
-        pattern = "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet"
         offset = 0
+        captures = (
+            []
+            if base_dataset is not None
+            else [(seed, trial, policy is not None) for trial in range(resets_per_task)]
+        )
+        captures.extend((value, value, False) for value in initial_seeds or [])
         for task in range(env.task_suite.get_num_tasks()):
             count = len(env.task_suite.get_task_init_states(task))
-            if resets_per_task > count:
-                raise ValueError(
-                    f"Task {task} has {count} reset states, requested {resets_per_task}"
-                )
-            for trial in range(resets_per_task):
+            instruction = env.task_suite.get_task(task).language
+            if base_dataset is None:
+                tasks.append({"task_index": task, "task": instruction})
+            for reset_seed, trial, with_kir in captures:
+                identity = (task, reset_seed, trial)
+                if identity in existing:
+                    continue
+                if trial >= count:
+                    raise ValueError(
+                        f"Task {task} has {count} reset states, index {trial} requested"
+                    )
                 obs, _ = env.reset(
-                    reset_state_ids=np.array([offset + trial]), seed=[seed]
+                    reset_state_ids=np.array([offset + trial]), seed=[reset_seed]
                 )
-                instruction = env.task_suite.get_task(task).language
                 if obs["task_descriptions"] != [instruction]:
                     raise ValueError(f"Task {task} returned {obs['task_descriptions']}")
-                if trial == 0:
-                    tasks.append({"task_index": task, "task": instruction})
-                episode = task * resets_per_task + trial
+                episode = next_episode
+                next_episode += 1
                 observations = [(0, obs, np.zeros(10, dtype=np.float32))]
-                if policy is not None:
-                    observations.extend(capture_kir(env, policy, obs, seed, kir_frame))
+                if with_kir:
+                    observations.extend(
+                        capture_kir(env, policy, obs, reset_seed, kir_frame)
+                    )
                 rows, hashes = [], []
                 for frame, obs, action in observations:
                     external = obs["main_images"].cpu().numpy()
@@ -124,7 +161,7 @@ def export_resets(
                     canvas = prepare_libero_canvases(external, wrist, 320, 192)[0]
                     hashes.append(hashlib.sha256(canvas.tobytes()).hexdigest())
                 output = root / pattern.format(
-                    episode_chunk=episode // 1000, episode_index=episode
+                    episode_chunk=episode // chunk_size, episode_index=episode
                 )
                 output.parent.mkdir(parents=True, exist_ok=True)
                 pq.write_table(pa.Table.from_pylist(rows, schema=schema), output)
@@ -134,11 +171,25 @@ def export_resets(
                             "episode_index": episode,
                             "task_index": task,
                             "reset_index": trial,
+                            "seed": reset_seed,
                             "frame_index": row["frame_index"],
                             "canvas_sha256": digest,
                         }
                     )
-                print(f"Rendered {episode}: {instruction} (reset {trial})", flush=True)
+                keyframes.append({"episode_index": episode, "frame_index": 0})
+                if with_kir:
+                    keyframes.append(
+                        {
+                            "episode_index": episode,
+                            "frame_index": kir_frame,
+                            "history_length": 4,
+                        }
+                    )
+                existing.add(identity)
+                print(
+                    f"Rendered {episode}: task {task}, seed {reset_seed}, reset {trial}",
+                    flush=True,
+                )
             offset += count
     finally:
         env.close()
@@ -147,7 +198,7 @@ def export_resets(
         json.dumps(
             {
                 "codebase_version": "v2.1",
-                "chunks_size": 1000,
+                "chunks_size": chunk_size,
                 "data_path": pattern,
                 "fps": 20,
             }
@@ -155,12 +206,12 @@ def export_resets(
         + "\n"
     )
     (meta / "tasks.jsonl").write_text("".join(json.dumps(row) + "\n" for row in tasks))
-    keyframes = [
+    stored_frames = [
         {"episode_index": row["episode_index"], "frame_index": row["frame_index"]}
         for row in episodes
     ]
     dataset = Cosmos3KeyframeDataset(
-        OmegaConf.create({"root": str(root), "keyframes": keyframes}), [192, 320]
+        OmegaConf.create({"root": str(root), "keyframes": stored_frames}), [192, 320]
     )
     for i, record in enumerate(episodes):
         sample = dataset[i]
@@ -177,25 +228,29 @@ def export_resets(
         ):
             raise ValueError(f"Keyframe {i} differs from its source LIBERO observation")
 
-    manifest = {
-        "suite": "libero_spatial",
-        "seed": seed,
-        "task_order_index": 0,
-        "reset_gripper_open": bool(cfg.reset_gripper_open),
-        "settle_steps": cfg.get("num_steps_wait", 15),
-        "camera_size": [256, 256],
-        "canvas_size": [192, 320],
-        "verified_keyframes": len(dataset),
-        "renderer": os.environ.get("MUJOCO_GL"),
-        "episodes": episodes,
-        "keyframes": [
-            dict(row, history_length=4) if row["frame_index"] == kir_frame else row
-            for row in keyframes
-            if row["frame_index"] in (0, kir_frame)
-        ],
-        "kir_frame": kir_frame if policy is not None else None,
-        "kir_policy_model": model_cfg.model_path if policy is not None else None,
-    }
+    manifest.update(
+        {
+            "suite": "libero_spatial",
+            "seed": manifest.get("seed", seed),
+            "initial_seeds": sorted(
+                {row["seed"] for row in episodes if row["frame_index"] == 0}
+            ),
+            "task_order_index": 0,
+            "reset_gripper_open": bool(cfg.reset_gripper_open),
+            "settle_steps": cfg.get("num_steps_wait", 15),
+            "camera_size": [256, 256],
+            "canvas_size": [192, 320],
+            "verified_keyframes": len(keyframes),
+            "verified_frames": len(dataset),
+            "renderer": os.environ.get("MUJOCO_GL"),
+            "episodes": episodes,
+            "keyframes": keyframes,
+            "kir_frame": kir_frame if policy is not None else manifest.get("kir_frame"),
+            "kir_policy_model": model_cfg.model_path
+            if policy is not None
+            else manifest.get("kir_policy_model"),
+        }
+    )
     (root / "reset-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 
@@ -238,11 +293,28 @@ def main():
     parser.add_argument("--model-config", type=Path, help="WoVR YAML for KIR capture.")
     parser.add_argument("--action-stats", type=Path)
     parser.add_argument("--kir-frame", type=int, default=24)
+    parser.add_argument(
+        "--initial-seeds",
+        type=int,
+        nargs="+",
+        help="Add initial frames using each value as both RNG seed and task reset index.",
+    )
+    parser.add_argument(
+        "--base-dataset",
+        type=Path,
+        help="Copy an existing export and add the requested initial frames.",
+    )
     args = parser.parse_args()
     if args.resets_per_task < 1:
         parser.error("--resets-per-task must be positive")
     if bool(args.model_config) != bool(args.action_stats):
         parser.error("KIR capture requires both --model-config and --action-stats")
+    if args.base_dataset and (args.model_config or not args.initial_seeds):
+        parser.error(
+            "--base-dataset requires --initial-seeds and excludes --model-config"
+        )
+    if any(seed < 0 for seed in args.initial_seeds or []):
+        parser.error("--initial-seeds requires nonnegative reset indices")
     if args.kir_frame < 4:
         parser.error("--kir-frame must allow four transitions after the initial frame")
     model_cfg = None
@@ -265,6 +337,8 @@ def main():
             model_cfg,
             args.action_stats,
             args.kir_frame,
+            initial_seeds=args.initial_seeds,
+            base_dataset=args.base_dataset,
         )
         staging.rename(destination)
     print(f"Verified and published {destination}")

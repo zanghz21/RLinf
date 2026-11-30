@@ -498,17 +498,25 @@ def test_npy_kir_keeps_reference_and_local_context(config, simulator, tmp_path):
 
 def test_parquet_manifest_mixes_initial_and_kir_starts(config, simulator, tmp_path):
     initial = {"episode_index": 1, "frame_index": 0}
+    other_initial = {"episode_index": 1, "frame_index": 10}
     middle = {"episode_index": 1, "frame_index": 24, "history_length": 4}
     (tmp_path / "reset-manifest.json").write_text(
-        json.dumps({"keyframes": [initial, middle]})
+        json.dumps({"keyframes": [initial, middle, other_initial]})
     )
     config.dataset.keyframes = []
     config.dataset.manifest = "reset-manifest.json"
+    config.dataset.kir_sampling_fraction = 0.5
     config.condition_frame_length = 5
     config.num_frames = 9
     simulator.temporal_factor = 4
     env = make_env(config, simulator)
-    assert len(env.dataset) == 2
+    assert len(env.dataset) == 3
+    torch.testing.assert_close(
+        env.dataset.reset_weights, torch.tensor([0.25, 0.5, 0.25])
+    )
+    for _ in range(3):
+        env.update_reset_state_ids()
+        assert env.reset_state_ids[0] == env.reset_state_ids[1]
     env.reset()
     obs, _ = env.reset(episode_indices=[0, 1])
     assert obs["main_images"][:, 0, 0, 0].tolist() == [10, 45]
@@ -518,7 +526,9 @@ def test_parquet_manifest_mixes_initial_and_kir_starts(config, simulator, tmp_pa
     assert kir_batch["video"][0][0][0, :5, 0, 0].tolist() == [10, 25, 30, 35, 45]
     assert kir_batch["action"][0][0][:4, 0].tolist() == [21, 22, 23, 24]
     config.enable_kir = False
-    assert len(make_env(config, simulator).dataset) == 1
+    initial_only = make_env(config, simulator).dataset
+    assert len(initial_only) == 2
+    assert initial_only.reset_weights is None
 
 
 def test_existing_rlinf_resnet_checkpoint_contract(config, simulator, tmp_path):

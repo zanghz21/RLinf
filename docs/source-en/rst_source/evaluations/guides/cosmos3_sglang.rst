@@ -279,22 +279,27 @@ recipe loads its step-3000 Cosmos export from
    export HF_HOME="$COSMOS3_PROJECT_DIR/../models/.hf-cache" HF_HUB_OFFLINE=1
    runtime="$COSMOS3_PROJECT_DIR/.baidu-h800-grpo/runtime"
    bash toolkits/cosmos3/prepare_spatial_wovr_reward.sh
-   resets="$COSMOS3_PROJECT_DIR/data/libero-spatial-wovr-kir"
+   resets="$COSMOS3_PROJECT_DIR/data/libero-spatial-wovr-kir-multiseed"
    if [[ ! -f "$resets/reset-manifest.json" ]]; then
        PYTHONPATH="$PWD" LIBERO_CONFIG_PATH="$runtime/libero-config" LIBERO_TYPE=standard \
          ROBOT_PLATFORM=LIBERO MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa CUDA_VISIBLE_DEVICES=0 \
          OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
          "$runtime/venv/bin/python" toolkits/cosmos3/prepare_libero_spatial_resets.py "$resets" \
            --model-config examples/embodiment/config/cosmos3_wovr.yaml \
-           --action-stats "$COSMOS3_PROJECT_DIR/../models/cosmos3-edge-sft-3000/libero_native_frame_wise_relative_rot6d.json"
+           --action-stats "$COSMOS3_PROJECT_DIR/../models/cosmos3-edge-sft-3000/libero_native_frame_wise_relative_rot6d.json" \
+           --initial-seeds 0 1 2 3 4 5 6 7
    fi
    bash examples/embodiment/run_cosmos3_wovr.sh runner.max_steps=2 runner.save_interval=2
 
 The export runs the SFT policy in MuJoCo and saves two-camera observations for
 frames 0 and 21–24 for each Spatial task. The window follows the 25-frame
 initialization samples and first-plus-final-four convention in RLinf's
-released Spatial KIR data. The manifest gives equal sampling weight to
-episode-start and KIR entries. Episode starts repeat the initial frame
+released Spatial KIR data. The exporter adds one initial frame per task
+for each seed from 0 to 7. It uses the seed value as the task's reset-state
+index as well. A previous export can supply the existing observations via
+``--base-dataset`` when adding seeds.
+The default ``env.train.dataset.kir_sampling_fraction=0.5`` gives equal
+probability to the two start types. Episode starts repeat the initial frame
 five times, and KIR starts give frame 24 to the policy. The world model
 conditions on the reference frame, the four most recent frames and their
 actions. The launcher uses GPUs 0, 1 and 2 for the actor, rollout and simulator.

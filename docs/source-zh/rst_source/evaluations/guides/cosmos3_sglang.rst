@@ -261,20 +261,24 @@ LeRobot v2 数据集，以及 ``RLinf/RLinf-Wan-LIBERO-Spatial`` 发布的奖励
    export HF_HOME="$COSMOS3_PROJECT_DIR/../models/.hf-cache" HF_HUB_OFFLINE=1
    runtime="$COSMOS3_PROJECT_DIR/.baidu-h800-grpo/runtime"
    bash toolkits/cosmos3/prepare_spatial_wovr_reward.sh
-   resets="$COSMOS3_PROJECT_DIR/data/libero-spatial-wovr-kir"
+   resets="$COSMOS3_PROJECT_DIR/data/libero-spatial-wovr-kir-multiseed"
    if [[ ! -f "$resets/reset-manifest.json" ]]; then
        PYTHONPATH="$PWD" LIBERO_CONFIG_PATH="$runtime/libero-config" LIBERO_TYPE=standard \
          ROBOT_PLATFORM=LIBERO MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa CUDA_VISIBLE_DEVICES=0 \
          OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
          "$runtime/venv/bin/python" toolkits/cosmos3/prepare_libero_spatial_resets.py "$resets" \
            --model-config examples/embodiment/config/cosmos3_wovr.yaml \
-           --action-stats "$COSMOS3_PROJECT_DIR/../models/cosmos3-edge-sft-3000/libero_native_frame_wise_relative_rot6d.json"
+           --action-stats "$COSMOS3_PROJECT_DIR/../models/cosmos3-edge-sft-3000/libero_native_frame_wise_relative_rot6d.json" \
+           --initial-seeds 0 1 2 3 4 5 6 7
    fi
    bash examples/embodiment/run_cosmos3_wovr.sh runner.max_steps=2 runner.save_interval=2
 
 每个 Spatial 任务使用 SFT 策略在 MuJoCo 中采集第 0 帧和第 21–24 帧的双视角观测。
 该时间窗沿用 RLinf 公布的 25 帧 Spatial KIR 样本和「首帧加末四帧」的加载规则。
-训练从数据清单均匀采样，首帧与 KIR 起点各占一半。首帧起点用同一帧填满五帧窗口，
+采集器为每个任务补充 seed 0–7 的首帧，并用 seed 值指定对应任务的初始状态索引。
+通过 ``--base-dataset`` 可从已有导出继续添加 seed。
+训练通过 ``env.train.dataset.kir_sampling_fraction=0.5`` 让首帧与 KIR 起点各占一半。
+首帧起点用同一帧填满五帧窗口，
 KIR 起点用第 24 帧作为策略的首个观测。世界模型始终使用参考帧、最近四帧和对应动作。
 训练入口分别在 GPU 0、1、2 上运行 actor、rollout 和模拟器。每次更新从同一起点
 采样八条轨迹，每条最多执行 240 个动作。在入口打印的运行目录中，查看

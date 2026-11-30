@@ -55,6 +55,18 @@ class Cosmos3KeyframeDataset(Dataset):
             self.keyframes.append((episode, frame, history))
         if not self.keyframes:
             raise ValueError("No Cosmos3 keyframes are configured")
+        self.reset_weights = None
+        fraction = cfg.get("kir_sampling_fraction")
+        if fraction is not None:
+            if not 0 <= fraction <= 1:
+                raise ValueError("kir_sampling_fraction must be between zero and one")
+            kir = torch.tensor([history > 0 for _, _, history in self.keyframes])
+            kir_count = int(kir.sum())
+            initial_count = len(kir) - kir_count
+            if initial_count and kir_count:
+                self.reset_weights = torch.where(
+                    kir, fraction / kir_count, (1 - fraction) / initial_count
+                )
 
     def __len__(self):
         return len(self.keyframes)
