@@ -269,7 +269,7 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         self.action_fps = action_fps
         self.guidance_scale = guidance_scale
         self.noise_std = noise_std
-        self.shift = shift
+        self.shift = float(shift)
         self.domain_name = domain_name
         self.action_view_point = action_view_point
         self.image_size = tuple(image_size)

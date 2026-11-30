@@ -280,8 +280,9 @@ recipe loads its step-3000 Cosmos export from
    bash toolkits/cosmos3/prepare_spatial_wovr_reward.sh
    resets="$COSMOS3_PROJECT_DIR/data/libero-spatial-wovr-resets"
    if [[ ! -f "$resets/reset-manifest.json" ]]; then
-       PYTHONPATH="$PWD" LIBERO_CONFIG_PATH="$runtime/libero-config" \
-         MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa \
+       PYTHONPATH="$PWD" LIBERO_CONFIG_PATH="$runtime/libero-config" LIBERO_TYPE=standard \
+         ROBOT_PLATFORM=LIBERO MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa CUDA_VISIBLE_DEVICES= \
+         OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
          "$runtime/venv/bin/python" toolkits/cosmos3/prepare_libero_spatial_resets.py "$resets"
    fi
    bash examples/embodiment/run_cosmos3_wovr.sh runner.max_steps=2 runner.save_interval=2

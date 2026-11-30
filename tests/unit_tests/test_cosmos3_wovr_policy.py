@@ -127,6 +127,7 @@ class TinyOmni(nn.Module):
     def generate_samples_from_batch(self, batch, **kwargs):
         self.batches.append(batch)
         assert batch["mode"] == ["forward_dynamics"]
+        assert isinstance(kwargs["shift"], float)
         video = batch["video"][0][0].float() / 127.5 - 1
         video = video + batch["action"][0][0].mean() * 0.01 + self.net.bias[0] * 5
         return {"vision": [video]}
@@ -731,6 +732,7 @@ def test_loader_preserves_weights_and_selects_trainable_heads(
             "model_path": str(tmp_path),
             "keys_to_select": ["missing"],
             "num_action_chunks": 4,
+            "shift": 1,
         },
         for_simulation=True,
     )
