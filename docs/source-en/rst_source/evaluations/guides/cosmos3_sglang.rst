@@ -276,6 +276,7 @@ recipe loads its step-3000 Cosmos export from
 .. code-block:: bash
 
    export COSMOS3_PROJECT_DIR="$(dirname "$PWD")"
+   export HF_HOME="$COSMOS3_PROJECT_DIR/../models/.hf-cache" HF_HUB_OFFLINE=1
    runtime="$COSMOS3_PROJECT_DIR/.baidu-h800-grpo/runtime"
    bash toolkits/cosmos3/prepare_spatial_wovr_reward.sh
    resets="$COSMOS3_PROJECT_DIR/data/libero-spatial-wovr-kir"
@@ -297,8 +298,9 @@ episode-start and KIR entries. Episode starts repeat the initial frame
 five times, and KIR starts give frame 24 to the policy. The world model
 conditions on the reference frame, the four most recent frames and their
 actions. The launcher uses GPUs 0, 1 and 2 for the actor, rollout and simulator.
-Each update collects eight trajectories from one shared reset for up to 240 actions. Check the two optimizer
-steps in ``train.log`` and the step-2 checkpoint under the printed run directory.
+Each update collects eight trajectories from one shared reset for up to 240
+actions. Check the two optimizer steps in ``train.log`` and the step-2 checkpoint
+under the printed run directory.
 For a shorter integration check, append ``env.train.max_episode_steps=48 actor.global_batch_size=24``.
 
 Choose unsolved keyframes from the target task. Each GRPO group starts from the

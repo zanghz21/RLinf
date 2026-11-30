@@ -37,15 +37,21 @@ class Cosmos3KeyframeDataset(Dataset):
         self.keyframes = []
         for row in rows or []:
             episode, frame, history = (
-                row["episode_index"], row["frame_index"], row.get("history_length", 0)
+                row["episode_index"],
+                row["frame_index"],
+                row.get("history_length", 0),
             )
             if any(type(i) is not int or i < 0 for i in (episode, frame, history)):
-                raise ValueError("Expected nonnegative episode, frame and history indices")
+                raise ValueError(
+                    "Expected nonnegative episode, frame and history indices"
+                )
             if history:
                 if not enable_kir:
                     continue
                 if history != condition_frame_length - 1 or frame < history:
-                    raise ValueError("KIR history must match the world model condition window")
+                    raise ValueError(
+                        "KIR history must match the world model condition window"
+                    )
             self.keyframes.append((episode, frame, history))
         if not self.keyframes:
             raise ValueError("No Cosmos3 keyframes are configured")
@@ -59,8 +65,8 @@ class Cosmos3KeyframeDataset(Dataset):
         sample = {"start_items": [anchor], "task": instruction}
         if history:
             window = []
-            for index in range(frame - history + 1, frame + 1):
-                item, task = self._read_frame(episode, index, include_action=True)
+            for context_frame in range(frame - history + 1, frame + 1):
+                item, task = self._read_frame(episode, context_frame, include_action=True)
                 if task != instruction:
                     raise ValueError("KIR context and reference must share a task")
                 window.append(item)
@@ -77,6 +83,8 @@ class Cosmos3KeyframeDataset(Dataset):
         if include_action:
             action = torch.as_tensor(metadata["cosmos_action"], dtype=torch.float32)
             if action.shape != (10,) or not torch.isfinite(action).all():
-                raise ValueError("KIR requires one finite native 10D action per local frame")
+                raise ValueError(
+                    "KIR requires one finite native 10D action per local frame"
+                )
             item["action"] = action
         return item, metadata["instruction"]

@@ -104,7 +104,10 @@ def export_resets(
                 for frame, obs, action in observations:
                     external = obs["main_images"].cpu().numpy()
                     wrist = obs["wrist_images"].cpu().numpy()
-                    if external.shape != (1, 256, 256, 3) or wrist.shape != external.shape:
+                    if (
+                        external.shape != (1, 256, 256, 3)
+                        or wrist.shape != external.shape
+                    ):
                         raise ValueError(
                             f"Unexpected LIBERO camera shapes {external.shape}, {wrist.shape}"
                         )

@@ -258,6 +258,7 @@ LeRobot v2 数据集，以及 ``RLinf/RLinf-Wan-LIBERO-Spatial`` 发布的奖励
 .. code-block:: bash
 
    export COSMOS3_PROJECT_DIR="$(dirname "$PWD")"
+   export HF_HOME="$COSMOS3_PROJECT_DIR/../models/.hf-cache" HF_HUB_OFFLINE=1
    runtime="$COSMOS3_PROJECT_DIR/.baidu-h800-grpo/runtime"
    bash toolkits/cosmos3/prepare_spatial_wovr_reward.sh
    resets="$COSMOS3_PROJECT_DIR/data/libero-spatial-wovr-kir"

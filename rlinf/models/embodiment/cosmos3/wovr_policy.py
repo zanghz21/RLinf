@@ -472,10 +472,14 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
                 raise ValueError("Multi-frame Cosmos context requires history actions")
         else:
             if not dynamics or context_length != 1 + self.temporal_factor:
-                raise ValueError("Cosmos dynamics require one reference plus a VAE block")
+                raise ValueError(
+                    "Cosmos dynamics require one reference plus a VAE block"
+                )
             history_actions = torch.as_tensor(history_actions).detach().float().cpu()
             if history_actions.shape != (context_length - 1, self.raw_action_dim):
-                raise ValueError("Expected one native Cosmos action per context transition")
+                raise ValueError(
+                    "Expected one native Cosmos action per context transition"
+                )
         mode = "forward_dynamics" if dynamics else "wam"
         frames = self.action_horizon + context_length
         prefix = torch.from_numpy(context.copy()).permute(3, 0, 1, 2)

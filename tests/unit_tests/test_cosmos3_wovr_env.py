@@ -122,7 +122,15 @@ def config(tmp_path):
             "frame_index": frame,
             "cosmos_action": [float(frame)] * 10,
         }
-        for frame, red in [(0, 10), (10, 40), (20, 255), (21, 25), (22, 30), (23, 35), (24, 45)]
+        for frame, red in [
+            (0, 10),
+            (10, 40),
+            (20, 255),
+            (21, 25),
+            (22, 30),
+            (23, 35),
+            (24, 45),
+        ]
     ]
     pq.write_table(
         pa.Table.from_pylist(rows), tmp_path / "data/chunk-000/episode_000001.parquet"

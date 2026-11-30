@@ -84,7 +84,8 @@ class Cosmos3Backend:
         if self.chunk > self.action_horizon:
             raise ValueError("Cosmos env.chunk must be at most action_horizon")
         if cfg.get("num_frames") not in (
-            None, self.action_horizon + self.condition_frame_length
+            None,
+            self.action_horizon + self.condition_frame_length,
         ):
             raise ValueError(
                 "Cosmos num_frames must equal the predicted chunk length "
@@ -107,7 +108,9 @@ class Cosmos3Backend:
             .requires_grad_(False)
         )
         if self.condition_frame_length not in (1, 1 + self.model.temporal_factor):
-            raise ValueError("Cosmos condition window must be one image or one reference plus a VAE block")
+            raise ValueError(
+                "Cosmos condition window must be one image or one reference plus a VAE block"
+            )
         self.weight_version = 0
         self._sessions: dict[int, dict[str, Any]] = {}
 
@@ -235,7 +238,8 @@ class Cosmos3Backend:
             sessions[int(env_id)] = {
                 "context": pixels,
                 "history_actions": init_actions[row, 1:].detach().float().cpu().clone()
-                if history_length else None,
+                if history_length
+                else None,
                 "prompt": augment_prompt(instructions[row]),
                 "seed": int(seeds[row]),
                 "step": 0,
@@ -286,7 +290,11 @@ class Cosmos3Backend:
                 seed,
                 history_actions=session["history_actions"],
             )
-            expected_frames = (self.action_horizon + context_length, *self.image_size, 3)
+            expected_frames = (
+                self.action_horizon + context_length,
+                *self.image_size,
+                3,
+            )
             if frames.dtype != np.uint8 or frames.shape != expected_frames:
                 raise ValueError(
                     f"Expected Cosmos RGB uint8 frames {expected_frames}, got {frames.shape}/{frames.dtype}"

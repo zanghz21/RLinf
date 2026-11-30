@@ -50,7 +50,11 @@ def _decode_image(value: Any, dataset_root: Path) -> Image.Image:
 
 
 def load_lerobot_observation(
-    dataset_root: Path, episode_index: int, frame_index: int, *, include_action: bool = False
+    dataset_root: Path,
+    episode_index: int,
+    frame_index: int,
+    *,
+    include_action: bool = False,
 ) -> tuple[Image.Image, Image.Image, dict[str, Any]]:
     """Read one two-camera observation and its instruction from LeRobot v2.
 
