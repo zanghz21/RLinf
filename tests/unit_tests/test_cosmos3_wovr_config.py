@@ -79,6 +79,7 @@ def test_embodied_config_routes_cosmos_weights(wovr_recipe, shared):
         (
             [
                 "weight_syncer=patch_syncer",
+                "actor.model.wovr.lora_enabled=false",
                 "weight_syncer.patch.init_sync.enabled=false",
             ],
             "initial patch sync",

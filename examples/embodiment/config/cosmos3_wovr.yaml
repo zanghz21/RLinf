@@ -34,8 +34,8 @@ runner:
 algorithm:
   adv_type: grpo
   loss_type: actor
-  group_size: 4
-  update_epoch: 2
+  group_size: 8
+  update_epoch: 1
   normalize_advantages: true
   reward_type: action_level
   logprob_type: action_level
@@ -49,16 +49,16 @@ actor:
   group_name: ActorGroup
   training_backend: fsdp
   seed: 1140
-  micro_batch_size: 1
-  global_batch_size: 4
+  micro_batch_size: 2
+  global_batch_size: 24  # Eight environments, three 16-action chunks per rollout.
   model:
     model_type: cosmos3
     wovr:
       enabled: true
-      lora_enabled: false  # True trains only generation Q/K/V/O adapters; false uses the train_* flags.
+      lora_enabled: true  # Only the native generation Q/K/V/O adapters are trainable.
       lora_rank: 16
       lora_alpha: 32
-    model_path: /path/to/cosmos3-libero-native
+    model_path: ${oc.env:COSMOS3_PROJECT_DIR,..}/../models/cosmos3-edge-sft-3000/model_hf
     native_config_path: null
     precision: bf16
     is_lora: false
@@ -66,12 +66,14 @@ actor:
     num_action_chunks: 16  # Leading actions executed before the next observation.
     action_dim: 10
     raw_action_dim: ${.action_dim}
-    num_inference_steps: 30
+    num_inference_steps: 4
+    rollout_batch_size: 4
+    image_size: [192, 320]
     fps: 20
-    guidance_scale: 1.5
-    noise_std: 0.1
-    shift: 5.0
-    # By default GRPO updates only the transformer generation expert.
+    guidance_scale: 1.0
+    noise_std: 0.3
+    shift: 1
+    # These switches apply when native LoRA is disabled.
     train_dit_backbone: true
     train_action_input_projection: false  # action2llm
     train_action_output_projection: false  # llm2action
@@ -79,12 +81,12 @@ actor:
     train_time_embedder: false
     keys_to_select: []
   optim:
-    lr: 1.0e-5
+    lr: 5.0e-5
     use_fp32_master_params: true
     adam_beta1: 0.9
-    adam_beta2: 0.999
+    adam_beta2: 0.95
     adam_eps: 1.0e-8
-    weight_decay: 0.0
+    weight_decay: 0.01
     clip_grad: 1.0
   fsdp_config:
     strategy: fsdp
@@ -93,7 +95,7 @@ actor:
     mixed_precision:
       param_dtype: bf16
       reduce_dtype: bf16
-      buffer_dtype: bf16
+      buffer_dtype: null
       cast_forward_inputs: false
       cast_root_forward_inputs: false
 
@@ -119,14 +121,15 @@ env:
   train:
     env_type: world_model
     backend: cosmos3
+    task_suite_name: libero_spatial
     wm_env_type: libero
     action_dim: ${actor.model.action_dim}
     chunk: ${actor.model.num_action_chunks}
     num_frames: null  # Defaults to action_horizon + one conditioning frame.
-    image_size: [192, 320]
+    image_size: ${actor.model.image_size}
     condition_frame_length: 1
     seed: ${actor.seed}
-    total_num_envs: 4
+    total_num_envs: 8
     group_size: ${algorithm.group_size}
     rollout_epoch: 1
     max_episode_steps: 48
@@ -137,20 +140,30 @@ env:
     reset_gripper_open: false
     enable_kir: true
     dataset:
-      root: /path/to/lerobot/libero
+      root: ${oc.env:COSMOS3_PROJECT_DIR,..}/data/libero-spatial-wovr-resets
       keyframes:
-        - episode_index: 1261
-          frame_index: 0
+        - {episode_index: 0, frame_index: 0}
+        - {episode_index: 1, frame_index: 0}
+        - {episode_index: 2, frame_index: 0}
+        - {episode_index: 3, frame_index: 0}
+        - {episode_index: 4, frame_index: 0}
+        - {episode_index: 5, frame_index: 0}
+        - {episode_index: 6, frame_index: 0}
+        - {episode_index: 7, frame_index: 0}
+        - {episode_index: 8, frame_index: 0}
+        - {episode_index: 9, frame_index: 0}
     use_rel_reward: true
     reward_coef: 1.0
     success_reward_threshold: 0.5
     terminate_at_first_success: true
     reject_successful_reset: true
     reward_model:
-      type: resnet
-      model_path: /path/to/libero-reward-model
+      type: ResnetRewModel
+      from_pretrained: ${oc.env:COSMOS3_PROJECT_DIR,..}/.baidu-h800-wovr/assets/resnet_rm.pth
+      use_success_probability: true
       camera_view: external
       view_size: [160, 160]
+      input_size: [256, 256]
     video_cfg:
       save_video: false
 

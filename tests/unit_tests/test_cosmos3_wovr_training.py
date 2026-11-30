@@ -117,6 +117,7 @@ def test_world_model_rollout_trains_standard_fsdp_actor(
     recipe = request.getfixturevalue("wovr_recipe")
     cfg = validate_cfg(
         recipe(
+            "algorithm.group_size=4",
             "actor.model.action_horizon=4",
             "actor.model.num_action_chunks=4",
             "actor.micro_batch_size=8",

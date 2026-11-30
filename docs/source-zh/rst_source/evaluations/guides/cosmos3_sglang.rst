@@ -236,7 +236,9 @@ FSDP actor 使用 RLinf 的 GRPO 优势估计和带裁剪的策略损失更新�
 和环境各分配一张 GPU。
 
 安装适配器使用的 Cosmos SDK 版本，准备带 LIBERO 动作头的未量化 Cosmos 权重、
-LeRobot v2 数据集和训练好的 RLinf ResNet 奖励权重。原生模型的 ``config.json``
+LeRobot v2 数据集，以及 ``RLinf/RLinf-Wan-LIBERO-Spatial`` 发布的奖励权重
+``resnet_rm.pth``。分类器使用 RLinf WoVR 版本的 ``diffsynth.models.reward_model``。
+原生模型的 ``config.json``
 也可通过 ``actor.model.native_config_path`` 单独指定。
 
 .. code-block:: bash
@@ -249,18 +251,20 @@ LeRobot v2 数据集和训练好的 RLinf ResNet 奖励权重。原生模型的 
      actor.model.model_path=/shared/cosmos-policy \
      env.train.dataset.root=/shared/lerobot/libero \
      'env.train.dataset.keyframes=[{episode_index:1261,frame_index:0}]' \
-     env.train.reward_model.model_path=/shared/rewards/libero.pth
+     env.train.reward_model.from_pretrained=/shared/rewards/resnet_rm.pth
 
 从目标任务中选取尚未成功的关键帧。每个 GRPO 组从同一张图像和相同指令出发。
-奖励模型默认从双视角画面中裁出 160×160 的外部相机图像。``env.train.success_reward_threshold``
+奖励模型从双视角画面中裁出 160×160 的外部相机图像，缩放到 256×256 后预测成功概率。
+Spatial 配置用相邻帧未取整的成功概率之差作为奖励。``env.train.success_reward_threshold``
 决定首次成功的动作，actor 的损失掩码保留该动作并屏蔽后续动作。每个动作块随机选择一个去噪步骤，
 保存该步骤的输入、输出和采样时的对数概率。actor 重算同一步转移的对数概率，按十个动作通道求和，
 得到用于更新策略的条件转移概率比。
 
 .. _cosmos3-grpo-trainable-parameters:
 
-两套 Cosmos3 GRPO 配置默认只训练扩散 Transformer（DiT）内部的生成专家，包括生成分支
-的最终归一化层，以及 Edge 模型中生成侧的 key 归一化层。如需同时训练 DiT 外的模块，
+两套 Cosmos3 GRPO 配置默认启用原生 LoRA。设置 ``actor.model.wovr.lora_enabled=false`` 后，
+训练扩散 Transformer（DiT）内部的生成专家，包括生成分支的最终归一化层，
+以及 Edge 模型中生成侧的 key 归一化层。这时如需同时训练 DiT 外的模块，
 可按需在启动命令末尾添加以下独立选项。
 
 * ``actor.model.train_action_input_projection=true`` 训练动作输入投影

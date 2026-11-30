@@ -363,15 +363,53 @@ def test_rejects_already_successful_keyframes(config, simulator):
 @pytest.mark.parametrize("view,red", [("external", 10), ("wrist", 17)])
 def test_reward_selects_camera_on_reset_and_step(config, simulator, view, red):
     config.reward_model.camera_view = view
+    config.reward_model.input_size = [24, 24]
     env = make_env(config, simulator)
     env.reset()
     initial_images = env.reward_model.calls[0][0]
-    assert initial_images.shape == (2, 3, 16, 16)
+    assert initial_images.shape == (2, 3, 24, 24)
     assert ((initial_images[0, 0, 0, 0] + 1) * 127.5).item() == pytest.approx(
         red, abs=0.01
     )
     env.chunk_step(actions([[20] * 4] * 2))
-    assert env.reward_model.calls[-1][0].shape == (8, 3, 16, 16)
+    assert env.reward_model.calls[-1][0].shape == (8, 3, 24, 24)
+
+
+def test_wovr_probability_preserves_binary_classifier_and_termination(
+    config, simulator, monkeypatch
+):
+    class BinaryClassifier(torch.nn.Module):
+        def __init__(self, path):
+            super().__init__()
+            self.net = torch.nn.Sequential(
+                torch.nn.AdaptiveAvgPool2d(1),
+                torch.nn.Flatten(),
+                torch.nn.Linear(3, 1, bias=False),
+                torch.nn.Sigmoid(),
+            )
+            with torch.no_grad():
+                self.net[2].weight.copy_(torch.tensor([[1.0, 0.0, 0.0]]))
+
+        def predict_rew(self, images):
+            return self.net(images.clamp(-1.0, 1.0).float()).round()
+
+    module = sys.modules["diffsynth.models.reward_model"]
+    monkeypatch.setattr(module, "ResnetRewModel", BinaryClassifier)
+    controls = actions([[30, 160, 250, 0]] * 2)
+    discrete = make_env(config, simulator)
+    discrete.reset()
+    _, binary, done, _, _ = discrete.chunk_step(controls)
+    assert binary[0].tolist() == [0, 1, 0, 0]
+
+    config.reward_model.use_success_probability = True
+    continuous = make_env(config, simulator)
+    continuous.reset()
+    _, probabilities, term, _, _ = continuous.chunk_step(controls)
+    torch.testing.assert_close(done, term)
+    torch.testing.assert_close(probabilities.round(), binary)
+    torch.testing.assert_close(
+        probabilities[0, :2], (torch.tensor([30, 160]) / 127.5 - 1).sigmoid()
+    )
 
 
 def test_task_conditioned_reward_receives_unaugmented_instructions(config, simulator):

@@ -33,6 +33,18 @@ from rlinf.models.embodiment.cosmos3.closed_loop_io import augment_prompt
 from rlinf.models.embodiment.cosmos3.wovr_policy import Cosmos3WoVRPolicy
 
 
+class _WoVRSuccessProbability(torch.nn.Module):
+    """Score frames with the Spatial classifier's sigmoid head before rounding."""
+
+    def __init__(self, classifier: torch.nn.Module):
+        super().__init__()
+        self.net = classifier.net
+
+    @torch.no_grad()
+    def predict_rew(self, images: torch.Tensor) -> torch.Tensor:
+        return self.net(images.clamp(-1.0, 1.0).float())
+
+
 @register_backend("cosmos3")
 class Cosmos3Backend:
     """Hold one frozen simulator with the policy's ``omni.*`` weight namespace.
@@ -120,6 +132,12 @@ class Cosmos3Backend:
     def load_reward_model(cfg: Any) -> torch.nn.Module:
         """Load an existing RLinf or WoVR success classifier without training it."""
         reward = cfg.reward_model
+        if reward.get("use_success_probability", False):
+            if reward.type != "ResnetRewModel":
+                raise ValueError("use_success_probability requires ResnetRewModel")
+            return _WoVRSuccessProbability(load_wovr_reward_model(cfg)).requires_grad_(
+                False
+            )
         if reward.type == "resnet":
             if not reward.get("model_path"):
                 raise ValueError(
@@ -142,27 +160,32 @@ class Cosmos3Backend:
     def reward_images(self, images: torch.Tensor) -> torch.Tensor:
         """Select the classifier's camera from normalized [B,3,H,W] canvases."""
         view = self.cfg.reward_model.get("camera_view", "canvas")
-        if view == "canvas":
-            return images
-        if view not in ("external", "wrist"):
+        if view not in ("canvas", "external", "wrist"):
             raise ValueError(
                 "reward_model.camera_view must be canvas, external, or wrist"
             )
-        height, width = self.cfg.reward_model.get(
-            "view_size", [images.shape[-2], images.shape[-1] // 2]
-        )
-        height, width = int(height), int(width)
-        if (
-            height <= 0
-            or width <= 0
-            or height > images.shape[-2]
-            or 2 * width > images.shape[-1]
-        ):
-            raise ValueError(
-                "reward_model.view_size must fit two cameras within the canvas"
+        if view != "canvas":
+            height, width = self.cfg.reward_model.get(
+                "view_size", [images.shape[-2], images.shape[-1] // 2]
             )
-        start = 0 if view == "external" else width
-        return images[..., :height, start : start + width]
+            height, width = int(height), int(width)
+            if (
+                height <= 0
+                or width <= 0
+                or height > images.shape[-2]
+                or 2 * width > images.shape[-1]
+            ):
+                raise ValueError(
+                    "reward_model.view_size must fit two cameras within the canvas"
+                )
+            start = 0 if view == "external" else width
+            images = images[..., :height, start : start + width]
+        size = self.cfg.reward_model.get("input_size")
+        if size is not None and tuple(size) != images.shape[-2:]:
+            images = torch.nn.functional.interpolate(
+                images.float(), size=tuple(size), mode="bilinear", align_corners=False
+            )
+        return images
 
     def open_session(
         self,

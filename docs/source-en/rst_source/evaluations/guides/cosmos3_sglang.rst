@@ -250,8 +250,10 @@ clipped actor loss. The default placement assigns one GPU each to the actor,
 rollout and environment workers.
 
 Install the native SDK revision used by the adapter, then supply an unquantized
-Cosmos export with trained LIBERO action heads, a LeRobot v2 dataset and a
-trained RLinf ResNet reward checkpoint. The native export's ``config.json`` can
+Cosmos export with trained LIBERO action heads, a LeRobot v2 dataset and the
+``resnet_rm.pth`` classifier from ``RLinf/RLinf-Wan-LIBERO-Spatial``.
+The classifier uses ``diffsynth.models.reward_model`` from the RLinf WoVR fork.
+The native export's ``config.json`` can
 also be supplied with ``actor.model.native_config_path``.
 
 .. code-block:: bash
@@ -264,11 +266,13 @@ also be supplied with ``actor.model.native_config_path``.
      actor.model.model_path=/shared/cosmos-policy \
      env.train.dataset.root=/shared/lerobot/libero \
      'env.train.dataset.keyframes=[{episode_index:1261,frame_index:0}]' \
-     env.train.reward_model.model_path=/shared/rewards/libero.pth
+     env.train.reward_model.from_pretrained=/shared/rewards/resnet_rm.pth
 
 Choose unsolved keyframes from the target task. Each GRPO group starts from the
 same frame and instruction. The default classifier sees the external view
-cropped to 160 by 160 from the dual-camera canvas. ``success_reward_threshold``
+cropped to 160 by 160 from the dual-camera canvas and resized to 256 by 256.
+The Spatial recipe uses the change in the classifier's unrounded success
+probability as the reward. ``success_reward_threshold``
 in ``env.train`` sets the first success. The actor's loss mask includes that action
 and excludes subsequent actions. For each chunk, the rollout samples a denoising
 transition index and records its input, output and behavior log probabilities.
@@ -277,10 +281,10 @@ action channels. The optimized ratio is the conditional transition density.
 
 .. _cosmos3-grpo-trainable-parameters:
 
-By default, both Cosmos3 GRPO recipes train only the generation expert inside the
+Both Cosmos3 GRPO recipes enable native LoRA by default. Setting
+``actor.model.wovr.lora_enabled=false`` trains the generation expert inside the
 diffusion transformer (DiT), including its final normalization and the generation-side
-key normalization on Edge. Append any of the following overrides to also train
-modules outside the DiT.
+key normalization on Edge. In that mode, the following overrides also train modules outside the DiT.
 
 * ``actor.model.train_action_input_projection=true`` trains the projection from
   noisy actions into the transformer's hidden space (``action2llm``).
