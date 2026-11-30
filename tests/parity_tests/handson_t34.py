@@ -31,6 +31,8 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+ACTUATOR_TEST_ACTION = np.linspace(-0.6, 0.6, 52, dtype=np.float32)
+
 
 def gate_contact_action(step, obs, start):
     sweep = -0.055 + 0.15 * np.clip((step - 32) / 24, 0, 1)
@@ -115,6 +117,9 @@ def save_reference(path, receipt, case):
         assert native._ycb01_failure_reason == (
             None if expected_success else "ball_or_hand_touched_gate"
         )
+        failure = str(native._ycb01_failure_reason)
+        env.reset(seed=seed)
+        targets = native_actuator_targets(native)
         np.savez(
             path,
             seed=seed,
@@ -123,7 +128,8 @@ def save_reference(path, receipt, case):
             rewards=rewards,
             endings=endings,
             contacts=contacts,
-            failure=str(native._ycb01_failure_reason),
+            failure=failure,
+            **{f"{side}_actuator_targets": target for side, target in targets.items()},
         )
         print(f"Saved {len(actions)} native steps to {path}", flush=True)
         receipt.write_text("reference", encoding="utf-8")
@@ -176,7 +182,9 @@ def verify_reset(env, replay_slot, reset_slot):
             after[name][untouched],
             rtol=0,
             atol=0,
-            msg=lambda why: f"Slot {reset_slot} reset changed another slot's {name}: {why}",
+            msg=lambda why: (
+                f"Slot {reset_slot} reset changed another slot's {name}: {why}"
+            ),
         )
     assert obs.shape == (1, 55)
     assert env.task.steps[replay_slot].item() == 8
@@ -234,14 +242,11 @@ def verify_fixture_poses(scene):
         )
 
 
-def verify_actuator_targets(env):
-    import torch
+def native_actuator_targets(native):
     from handson.eef52 import decode_command, live_state
 
-    native = env.scene.native
     measured, _ = live_state(native)
-    raw_action = np.linspace(-0.6, 0.6, 52, dtype=np.float32)
-    delta = np.tanh(raw_action.reshape(2, 26))
+    delta = np.tanh(ACTUATOR_TEST_ACTION.reshape(2, 26))
     target = measured.reshape(2, 26).copy()
     target[:, :3] += 0.02 * delta[:, :3]
     rotation = Rotation.from_rotvec(0.10 * delta[:, 3:6])
@@ -249,15 +254,28 @@ def verify_actuator_targets(env):
     target[:, 6:] += 0.15 * delta[:, 6:]
     native._apply_action(decode_command(target.ravel()))
     native._apply_joint_targets()
+    return {
+        side: native._joint_targets[side].cpu().numpy().copy()
+        for side in native._robots
+    }
+
+
+def verify_actuator_targets(env, trace):
+    import torch
+
+    if "right_actuator_targets" not in trace:
+        return None
     env.control.apply(
-        torch.as_tensor(raw_action, device=env.scene.device).expand(
+        torch.as_tensor(ACTUATOR_TEST_ACTION, device=env.scene.device).expand(
             env.scene.num_envs, -1
         )
     )
     max_error = 0.0
     for side, view in env.scene.articulations.items():
         actual = view.get_dof_position_targets()
-        expected = native._joint_targets[side].expand_as(actual)
+        expected = actual.new_tensor(trace[f"{side}_actuator_targets"]).expand_as(
+            actual
+        )
         max_error = max(max_error, (actual - expected).abs().max().item())
         torch.testing.assert_close(actual, expected, atol=2e-5, rtol=0)
     return max_error
@@ -273,7 +291,7 @@ def compare(env, trace, replay_slot):
     np.testing.assert_allclose(
         obs, np.broadcast_to(obs[0], obs.shape), atol=2e-5, rtol=0
     )
-    target_error = verify_actuator_targets(env)
+    target_error = verify_actuator_targets(env, trace)
     states, rewards, endings, contacts = [obs[replay_slot].copy()], [], [], []
     unchanged_buffers = 0
     neighbor_travel = 0.0

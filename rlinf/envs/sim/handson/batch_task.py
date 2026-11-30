@@ -24,6 +24,7 @@ class HandsOnBatchTask:
         num_envs: int,
         max_episode_steps: int,
         task_id: str = "t34_roll_ball_through_gate",
+        scene_asset_dir: str | None = None,
     ) -> None:
         if task_id != "t34_roll_ball_through_gate":
             raise ValueError(f"Expected t34_roll_ball_through_gate, got {task_id}")
@@ -36,15 +37,14 @@ class HandsOnBatchTask:
         from rlinf.envs.sim.handson.parallel_scene import T34ParallelScene
         from rlinf.envs.sim.handson.parallel_task import ParallelT34Task
 
-        self.scene = T34ParallelScene(num_envs)
-        self._table_top_z = self.scene.native._current_table_top_z()
+        self.scene = T34ParallelScene(num_envs, asset_dir=scene_asset_dir)
         self.control = ParallelControl(self.scene)
         self.task = ParallelT34Task(
             num_envs,
             self.scene.device,
-            sim_dt=self.scene.native._physics_dt,
-            control_dt=self.scene.native._control_dt,
-            time_limit=self.scene.native._time_limit,
+            sim_dt=self.scene.physics_dt,
+            control_dt=self.scene.control_dt,
+            time_limit=self.scene.time_limit,
             max_episode_steps=max_episode_steps,
         )
 
@@ -55,7 +55,7 @@ class HandsOnBatchTask:
     def reset(self, ids: np.ndarray, seeds: np.ndarray) -> tuple[np.ndarray, dict]:
         """Restore selected slots without advancing the shared simulation clock."""
         layouts = self.task.sample_layout(
-            seeds, self._table_top_z, self.scene.reset_hand_points
+            seeds, self.scene.table_top_z, self.scene.reset_hand_points
         )
         env_ids = torch.as_tensor(ids, device=self.scene.device, dtype=torch.long)
         self.control.reset(env_ids)
@@ -70,7 +70,7 @@ class HandsOnBatchTask:
         self.control.apply(
             torch.as_tensor(actions, device=self.scene.device, dtype=torch.float32)
         )
-        for _ in range(self.scene.native._n_substeps):
+        for _ in range(self.scene.n_substeps):
             self.scene.step_physics()
             poses = self.scene.body_poses()
             self.task.substep(poses, *self.scene.contact_forces())

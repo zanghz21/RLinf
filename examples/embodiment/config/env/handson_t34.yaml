@@ -1,6 +1,7 @@
 env_type: handson
 init_params:
   task_id: t34_roll_ball_through_gate
+  scene_asset_dir: null
 
 # All slots on an environment worker share a GPU PhysX scene.
 total_num_envs: 2

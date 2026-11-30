@@ -24,11 +24,12 @@ class ParallelControl:
 
     def __init__(self, scene):
         from handson.eef52 import hand_indices
+        from isaaclab.controllers import (
+            DifferentialIKController,
+            DifferentialIKControllerCfg,
+        )
         from isaaclab.utils.math import axis_angle_from_quat, quat_mul
 
-        native = scene.native
-        if native._arm_ik_backend != "dls":
-            raise ValueError("Parallel T34 requires HandsOn's Isaac Lab DLS controller")
         self._axis_angle_from_quat = axis_angle_from_quat
         self._quat_mul = quat_mul
         self._views = scene.articulations
@@ -37,30 +38,37 @@ class ParallelControl:
         self._indices = torch.arange(
             self._num_envs, dtype=torch.int32, device=scene.device
         )
-        self._arms = native._arm_joint_ids
-        self._fingers = native._hand_joint_ids
-        self._palms = native._ee_body_indices
-        self._jacobian_rows = native._ee_jacobi_indices
+        self._arms = {}
+        self._fingers = {}
+        self._palms = {}
+        self._jacobian_rows = {}
         self._controllers = {}
         self._limits = {}
         self._home = {}
         for side in self.sides:
-            robot = native._robots[side]
+            robot = scene.robot_config[side]
             view = self._views[side]
+            self._arms[side] = robot["arm_ids"]
+            self._fingers[side] = robot["hand_ids"]
+            self._palms[side] = robot["palm_index"]
+            self._jacobian_rows[side] = robot["jacobian_index"]
             names = list(view.shared_metatype.dof_names)
-            if names != list(robot.joint_names) or hand_indices(names, side) != list(
-                self._fingers[side]
+            if (
+                names != robot["dof_names"]
+                or hand_indices(names, side) != self._fingers[side]
             ):
                 raise RuntimeError(f"{side} joint order differs from EEF52")
             palm_name = view.shared_metatype.link_names[self._palms[side]]
             if palm_name != f"{side}_palm_link":
                 raise RuntimeError(f"{side} articulation has an unexpected palm index")
-            self._controllers[side] = native._ik_controller_cls(
-                native._ik_controllers[side].cfg,
+            self._controllers[side] = DifferentialIKController(
+                DifferentialIKControllerCfg(**robot["ik"]),
                 num_envs=self._num_envs,
                 device=scene.device,
             )
-            self._limits[side] = robot.data.soft_joint_pos_limits[0].to(scene.device)
+            self._limits[side] = torch.as_tensor(
+                robot["limits"], device=scene.device, dtype=torch.float32
+            )
             # PhysX indexed setters take a full (view.count, view.max_dofs)
             # buffer and read only the requested rows.
             self._home[side] = tuple(

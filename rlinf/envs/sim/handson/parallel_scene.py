@@ -12,231 +12,157 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""HandsOn's authored T34 stage, replicated inside one GPU PhysX scene."""
+"""Load and clone the exported T34 workcell inside one GPU PhysX scene."""
 
+import json
 import math
+import os
+from pathlib import Path
 
 import numpy as np
 import torch
 
+DEFAULT_ASSET_DIR = Path("~/.cache/rlinf/handson/t34")
 
-def _clone_task_environments(stage, num_envs, physics_scene_path):
-    from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
-    from pxr import Gf, Usd, UsdPhysics
 
-    # HandsOn controls its original robots by absolute path. Keep /World as
-    # slot zero. A sibling namespace can reference /World without a USD cycle.
-    class CloneScene(InteractiveScene):
-        @property
-        def env_ns(self):
-            return "/T34Envs"
-
-    count = num_envs - 1
-    scene = CloneScene(
-        InteractiveSceneCfg(
-            num_envs=count,
-            env_spacing=0.0,
-            replicate_physics=True,
-            # Use explicit collision groups so the original slot participates
-            # in the same filtering as the managed slots and shared floor.
-            filter_collisions=False,
-            clone_in_fabric=False,
-        )
-    )
-    # Reserve the origin for HandsOn. Keep the grid within two metres of
-    # zero on each axis: float32 positions tens of metres away change the
-    # ball's rolling distance. Collision groups isolate overlapping geometry.
+def _grid_origins(num_envs: int) -> np.ndarray:
     width = math.ceil(math.sqrt(num_envs))
-    slots = np.arange(1, num_envs)
+    ids = np.arange(num_envs)
     axis = np.arange(width)
     axis[(width + 1) // 2 :] -= width
+    # Keep the physics grid near zero to limit world-coordinate rounding.
     axis = axis * (4.0 / width)
-    positions = np.column_stack(
-        (axis[slots % width], axis[slots // width], np.zeros_like(slots))
-    )
-    # GridCloner reuses these transforms in clone_environments().
-    scene.cloner.get_clone_transforms(count, position_offsets=positions)
-
-    template = stage.GetPrimAtPath(scene.env_prim_paths[0])
-    template.GetReferences().AddInternalReference("/World")
-    source = stage.GetPrimAtPath("/World")
-    retained = {"Task", "HandsOnRobots", "PhysicsMaterials", "Looks"}
-    for child in source.GetChildren():
-        if child.GetName() not in retained:
-            stage.OverridePrim(
-                template.GetPath().AppendChild(child.GetName())
-            ).SetActive(False)
-
-    # T34's kinematic floor has the local world frame. Anchor auxiliary rigs
-    # to it because the PhysX replicator does not translate a joint's world
-    # endpoint for each replica. Keep the fixed-base hands as articulations.
-    floor_path = "Task/worldBody/floor"
-    floor = template.GetPath().AppendPath(floor_path)
-    floor_body = UsdPhysics.RigidBodyAPI(stage.GetPrimAtPath(floor))
-    if not floor_body or not floor_body.GetKinematicEnabledAttr().Get():
-        raise RuntimeError("T34 requires a kinematic floor for its fixture anchors")
-    # Its PhysX plane extends infinitely in XY. Share the original collider
-    # across lanes and retain each local floor body as a joint endpoint.
-    stage.GetPrimAtPath(floor.AppendPath("collisions/CollisionPlane")).SetActive(False)
-    for prim in Usd.PrimRange(template):
-        if not prim.IsA(UsdPhysics.Joint):
-            continue
-        joint = UsdPhysics.Joint(prim)
-        body0 = joint.GetBody0Rel().GetTargets()
-        body1 = joint.GetBody1Rel().GetTargets()
-        if bool(body0) != bool(body1):
-            attr = joint.GetLocalPos1Attr() if body0 else joint.GetLocalPos0Attr()
-            body = stage.GetPrimAtPath((body0 or body1)[0])
-            if body.HasAPI(UsdPhysics.ArticulationRootAPI):
-                world_end = joint.GetBody1Rel() if body0 else joint.GetBody0Rel()
-                world_end.SetTargets([floor])
-                joint.CreateExcludeFromArticulationAttr(True)
-            else:
-                attr.Set(attr.Get() + Gf.Vec3f(*positions[0]))
-
-    scene.clone_environments(copy_from_source=False)
-    shared_floor = source.GetPath().AppendPath(floor_path)
-    scene.cloner.filter_collisions(
-        physics_scene_path,
-        "/T34Groups",
-        ["/World", *scene.env_prim_paths],
-        global_paths=[str(shared_floor)],
-    )
-    # The shared floor is a descendant of /World. Give it membership only
-    # in the global group, which collides with every environment.
-    original_group = stage.GetPrimAtPath("/T34Groups/group0")
-    Usd.CollectionAPI.Get(original_group, "colliders").CreateExcludesRel().AddTarget(
-        shared_floor
-    )
-    return scene
+    return np.column_stack((axis[ids % width], axis[ids // width], np.zeros_like(ids)))
 
 
 class T34ParallelScene:
-    """One SimulationContext, two batched articulations, three batched bodies."""
+    """One Isaac Lab simulation with identical workcells and a shared floor."""
 
-    def __init__(self, num_envs: int, device: str = "cuda:0"):
-        from handson.sim.isaaclab.abc_collection_env import HandsOnABCIsaacLabEnv
-        from handson.sim.isaaclab.ycb01_semantics import (
-            YCB01_BALL_NAME,
-            YCB01_GATE_BODY_NAMES,
-            YCB01_TASK_NAME,
-        )
-        from handson.tasks.registry import TASKS
+    def __init__(
+        self,
+        num_envs: int,
+        device: str = "cuda:0",
+        *,
+        asset_dir: str | Path | None = None,
+    ) -> None:
+        from isaaclab.app import AppLauncher
 
         self.device = torch.device(device)
         if num_envs < 1 or self.device.type != "cuda":
             raise ValueError("Parallel T34 requires at least one environment and CUDA")
         self.num_envs = num_envs
-
-        class NativeT34(HandsOnABCIsaacLabEnv):
-            clone_scene = None
-
-            def _configure_task_simulation_settings(self):
-                super()._configure_task_simulation_settings()
-                sim = self._sim
-                reset = sim.reset
-
-                def reset_with_clones(*args, **kwargs):
-                    del sim.reset
-                    if not self.default_appearance_report:
-                        raise RuntimeError(
-                            "T34 requires a verified template before cloning"
-                        )
-                    if num_envs > 1:
-                        self.clone_scene = _clone_task_environments(
-                            self._stage, num_envs, sim.cfg.physics_prim_path
-                        )
-                    return reset(*args, **kwargs)
-
-                # The pinned HandsOn runtime installs and verifies the default
-                # appearance between this hook and its first PhysX reset.
-                sim.reset = reset_with_clones
-
-            def _apply_reset_visual_randomization(self):
-                """Keep the verified template appearance fixed during rollouts."""
-
-        kwargs = dict(TASKS[YCB01_TASK_NAME].native_contract()["constructor"])
-        kwargs.update(
-            isaac_device=str(self.device),
-            launch_isaac=True,
-            headless=True,
-            image_obs=False,
-            hz=0,
-            time_limit=45.0,
-            render_mode="human",
-        )
-        self.native = NativeT34(YCB01_TASK_NAME, **kwargs)
-        self._ball_name = YCB01_BALL_NAME
-        self._gate_names = YCB01_GATE_BODY_NAMES
-        try:
-            self.native.reset(seed=0)
-            self.roots = ["/World"]
-            self.origins = torch.zeros((1, 3), device=self.device)
-            if self.native.clone_scene is not None:
-                self.roots.extend(self.native.clone_scene.env_prim_paths)
-                self.origins = torch.cat(
-                    (self.origins, self.native.clone_scene.env_origins)
-                )
-            self._physics_view = self.native._task_physics_sim_view
-            self.reset_hand_points = np.array(
-                [
-                    point
-                    for side in ("right", "left")
-                    for point in self.native._reset_robot_body_points(side)
-                ]
+        bundle = (
+            Path(
+                asset_dir
+                or os.environ.get("HANDSON_T34_ASSET_DIR")
+                or DEFAULT_ASSET_DIR
             )
+            .expanduser()
+            .resolve()
+        )
+        if not all(
+            (bundle / name).is_file()
+            for name in ("scene.json", "workcell.usdc", "ground.usdc")
+        ):
+            raise FileNotFoundError(
+                f"T34 scene assets are missing from {bundle}. "
+                "Generate them with python -m rlinf.envs.sim.handson.export_scene "
+                f"--output-dir {bundle}."
+            )
+        metadata = json.loads((bundle / "scene.json").read_text(encoding="utf-8"))
+        self.control_dt = metadata["control_dt"]
+        self.physics_dt = metadata["physics"]["dt"]
+        self.n_substeps = metadata["substeps"]
+        self.time_limit = metadata["time_limit"]
+        self.table_top_z = metadata["table_top_z"]
+        self.reset_hand_points = np.asarray(metadata["reset_hand_points"])
+        self.robot_config = metadata["robots"]
+        self._sim = None
+        os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
+        self._app = AppLauncher(headless=True, device=device).app
+        try:
+            self._load_workcells(bundle, metadata["physics"])
             self._bind_articulations()
-            self._bind_bodies_and_contacts()
+            self._bind_bodies_and_contacts(metadata)
         except BaseException:
             self.close()
             raise
 
-    def _paths(self, source_path):
+    def _load_workcells(self, bundle: Path, physics: dict) -> None:
+        import omni.usd
+        from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
+        from isaaclab.sim import (
+            PhysxCfg,
+            RigidBodyMaterialCfg,
+            SimulationCfg,
+            SimulationContext,
+            UsdFileCfg,
+        )
+
+        physics = dict(physics)
+        physics["physx"] = PhysxCfg(**physics["physx"])
+        physics["physics_material"] = RigidBodyMaterialCfg(
+            **physics["physics_material"]
+        )
+        self._sim = SimulationContext(SimulationCfg(device=str(self.device), **physics))
+        stage = omni.usd.get_context().get_stage()
+        ground = UsdFileCfg(usd_path=str(bundle / "ground.usdc"))
+        ground.func("/World/ground", ground)
+        scene = InteractiveScene(
+            InteractiveSceneCfg(
+                num_envs=self.num_envs,
+                env_spacing=0.0,
+                replicate_physics=True,
+                filter_collisions=False,
+            )
+        )
+        positions = _grid_origins(self.num_envs)
+        scene.cloner.get_clone_transforms(self.num_envs, position_offsets=positions)
+        stage.GetPrimAtPath(scene.env_prim_paths[0]).GetReferences().AddReference(
+            str(bundle / "workcell.usdc")
+        )
+        scene.clone_environments(copy_from_source=False)
+        # USD collision groups keep the compact grid within the PhysX pair
+        # budget even when the visual workcells overlap.
+        scene.filter_collisions(global_prim_paths=["/World/ground"])
+        self.roots = scene.env_prim_paths
+        self.origins = scene.env_origins
+        self._sim.reset()
+        self._physics_view = self._sim.physics_sim_view
+
+    def _paths(self, source_path: str) -> list[str]:
         if not source_path.startswith("/World/"):
-            raise ValueError(f"Unexpected HandsOn source prim {source_path}")
+            raise ValueError(f"Unexpected T34 asset path {source_path}")
         return [root + source_path[len("/World") :] for root in self.roots]
 
-    def _bind_articulations(self):
+    def _bind_articulations(self) -> None:
         self.articulations = {}
         self.robot_home = {}
-        for side, robot in self.native._robots.items():
-            paths = self._paths(robot.root_physx_view.prim_paths[0])
+        for side, robot in self.robot_config.items():
+            paths = self._paths(robot["path"])
             view = self._physics_view.create_articulation_view(paths)
             if list(view.prim_paths) != paths or view.count != self.num_envs:
                 raise RuntimeError(
                     f"Could not bind all {side} robot articulations in order"
                 )
-            q = view.get_dof_positions()
-            if q.device.type != "cuda":
-                raise RuntimeError(f"PhysX returned {q.device} joint state for {side}")
+            position = view.get_dof_positions()
+            if position.device != self.device:
+                raise RuntimeError(
+                    f"PhysX returned {position.device} joint state for {side}"
+                )
             self.articulations[side] = view
-            self.robot_home[side] = (
-                q[0].clone(),
-                view.get_dof_velocities()[0].clone(),
-                view.get_dof_position_targets()[0].clone(),
-                view.get_dof_velocity_targets()[0].clone(),
+            self.robot_home[side] = tuple(
+                position.new_tensor(row) for row in robot["home"]
             )
-            # Isaac Lab applies actuator overrides to its source articulation
-            # after PhysX loads USD. Transfer those live properties to clones.
-            if self.num_envs > 1:
-                for property_name in (
-                    "dof_stiffnesses",
-                    "dof_dampings",
-                    "dof_limits",
-                    "dof_max_forces",
-                    "dof_max_velocities",
-                    "dof_armatures",
-                    "dof_friction_coefficients",
-                ):
-                    values = getattr(view, "get_" + property_name)()
-                    template = values[:1].expand_as(values)
-                    if not torch.equal(values, template):
-                        ids = torch.arange(
-                            self.num_envs, device=values.device, dtype=torch.int32
-                        )
-                        getattr(view, "set_" + property_name)(
-                            template.contiguous(), ids
-                        )
+            # USD does not capture actuator properties changed by live tensor setters.
+            for name, saved_values in robot["drive"].items():
+                values = getattr(view, "get_" + name)()
+                desired = values.new_tensor(saved_values).expand_as(values)
+                if not torch.equal(values, desired):
+                    ids = torch.arange(
+                        self.num_envs, device=values.device, dtype=torch.int32
+                    )
+                    getattr(view, "set_" + name)(desired.contiguous(), ids)
 
     def _contact_view(self, sensor, filters):
         sensor_paths = self._paths(sensor)
@@ -257,27 +183,22 @@ class T34ParallelScene:
             raise RuntimeError(f"Incomplete T34 PhysX contact view for {sensor}")
         return view
 
-    def _bind_bodies_and_contacts(self):
+    def _bind_bodies_and_contacts(self, metadata: dict) -> None:
         self._bodies = {}
-        body_paths = {}
-        for name in (self._ball_name, *self._gate_names):
-            source = str(self.native._find_rigid_body_prim(name).GetPath())
-            paths = self._paths(source)
+        body_paths = metadata["rigid_bodies"]
+        for name, path in body_paths.items():
+            paths = self._paths(path)
             view = self._physics_view.create_rigid_body_view(paths)
             if list(view.prim_paths) != paths or view.count != self.num_envs:
                 raise RuntimeError(f"Could not bind all T34 {name} bodies in order")
             self._bodies[name] = view
-            body_paths[name] = source
-        ball = body_paths[self._ball_name]
-        right_hand = self.native._c04_right_hand_body_paths()
-        both_hands = self.native._c02_hand_body_paths()
+        ball = body_paths[metadata["ball_name"]]
+        gates = [body_paths[name] for name in metadata["gate_names"]]
+        right_hand = metadata["right_hand_contacts"]
+        both_hands = metadata["both_hand_contacts"]
         self._hand_ball = self._contact_view(ball, right_hand)
-        self._ball_gates = [
-            self._contact_view(ball, [body_paths[g]]) for g in self._gate_names
-        ]
-        self._hand_gates = [
-            self._contact_view(body_paths[g], both_hands) for g in self._gate_names
-        ]
+        self._ball_gates = [self._contact_view(ball, [gate]) for gate in gates]
+        self._hand_gates = [self._contact_view(gate, both_hands) for gate in gates]
 
     def body_poses(self):
         """Return local XYZ and WXYZ orientation for all three moving objects."""
@@ -308,11 +229,11 @@ class T34ParallelScene:
         self._physics_view.update_articulations_kinematic()
 
     def step_physics(self):
-        self.native._sim.step(render=False)
+        self._sim.step(render=False)
 
     def contact_forces(self):
         def total(view):
-            matrix = view.get_contact_force_matrix(self.native._sim_dt)
+            matrix = view.get_contact_force_matrix(self.physics_dt)
             return (
                 torch.linalg.vector_norm(matrix, dim=-1)
                 .reshape(self.num_envs, -1)
@@ -325,5 +246,9 @@ class T34ParallelScene:
             torch.stack([total(view) for view in self._hand_gates], dim=1),
         )
 
-    def close(self):
-        self.native.close()
+    def close(self) -> None:
+        """Unsubscribe the standalone timeline callback before closing Kit."""
+        if self._sim is not None:
+            self._sim.clear_instance()
+            self._sim = None
+        self._app.close(wait_for_replicator=False)
