@@ -253,6 +253,23 @@ LeRobot v2 数据集，以及 ``RLinf/RLinf-Wan-LIBERO-Spatial`` 发布的奖励
      'env.train.dataset.keyframes=[{episode_index:1261,frame_index:0}]' \
      env.train.reward_model.from_pretrained=/shared/rewards/resnet_rm.pth
 
+在 H800 上复用 LIBERO Spatial GRPO 环境时，从 WoVR 仓库根目录执行下列命令。项目目录下已有 GRPO 运行环境，配置会从项目目录的相对路径 ``../models/cosmos3-edge-sft-3000/model_hf`` 加载第 3000 步的 Cosmos 权重。
+
+.. code-block:: bash
+
+   export COSMOS3_PROJECT_DIR="$(dirname "$PWD")"
+   runtime="$COSMOS3_PROJECT_DIR/.baidu-h800-grpo/runtime"
+   bash toolkits/cosmos3/prepare_spatial_wovr_reward.sh
+   resets="$COSMOS3_PROJECT_DIR/data/libero-spatial-wovr-resets"
+   if [[ ! -f "$resets/reset-manifest.json" ]]; then
+       PYTHONPATH="$PWD" LIBERO_CONFIG_PATH="$runtime/libero-config" \
+         MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa \
+         "$runtime/venv/bin/python" toolkits/cosmos3/prepare_libero_spatial_resets.py "$resets"
+   fi
+   bash examples/embodiment/run_cosmos3_wovr.sh runner.max_steps=2 runner.save_interval=2
+
+准备脚本校验官方分类器权重，并为十个 Spatial 任务各导出一个双视角初始观测。训练入口分别在 GPU 0、1、2 上运行 actor、rollout 和模拟器。每次更新从同一初始观测采样八条轨迹，每条最多执行 48 个动作。在入口打印的运行目录中，查看 ``train.log`` 里的两次优化更新和第 2 步保存的检查点。
+
 从目标任务中选取尚未成功的关键帧。每个 GRPO 组从同一张图像和相同指令出发。
 奖励模型从双视角画面中裁出 160×160 的外部相机图像，缩放到 256×256 后预测成功概率。
 Spatial 配置用相邻帧未取整的成功概率之差作为奖励。``env.train.success_reward_threshold``

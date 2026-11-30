@@ -268,6 +268,30 @@ also be supplied with ``actor.model.native_config_path``.
      'env.train.dataset.keyframes=[{episode_index:1261,frame_index:0}]' \
      env.train.reward_model.from_pretrained=/shared/rewards/resnet_rm.pth
 
+To reuse the H800 LIBERO Spatial GRPO environment, run the following from the
+WoVR checkout. The project directory contains the existing GRPO runtime. The
+recipe loads its step-3000 Cosmos export from
+``../models/cosmos3-edge-sft-3000/model_hf`` relative to that directory.
+
+.. code-block:: bash
+
+   export COSMOS3_PROJECT_DIR="$(dirname "$PWD")"
+   runtime="$COSMOS3_PROJECT_DIR/.baidu-h800-grpo/runtime"
+   bash toolkits/cosmos3/prepare_spatial_wovr_reward.sh
+   resets="$COSMOS3_PROJECT_DIR/data/libero-spatial-wovr-resets"
+   if [[ ! -f "$resets/reset-manifest.json" ]]; then
+       PYTHONPATH="$PWD" LIBERO_CONFIG_PATH="$runtime/libero-config" \
+         MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa \
+         "$runtime/venv/bin/python" toolkits/cosmos3/prepare_libero_spatial_resets.py "$resets"
+   fi
+   bash examples/embodiment/run_cosmos3_wovr.sh runner.max_steps=2 runner.save_interval=2
+
+The setup verifies the published classifier checkpoint, then exports one
+two-camera reset for each of the ten Spatial tasks. The launcher uses GPUs 0,
+1 and 2 for the actor, rollout and simulator. Each update collects eight
+trajectories from one shared reset for up to 48 actions. Check the two optimizer
+steps in ``train.log`` and the step-2 checkpoint under the printed run directory.
+
 Choose unsolved keyframes from the target task. Each GRPO group starts from the
 same frame and instruction. The default classifier sees the external view
 cropped to 160 by 160 from the dual-camera canvas and resized to 256 by 256.
