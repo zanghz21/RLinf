@@ -269,7 +269,8 @@ LeRobot v2 数据集，以及 ``RLinf/RLinf-Wan-LIBERO-Spatial`` 发布的奖励
    fi
    bash examples/embodiment/run_cosmos3_wovr.sh runner.max_steps=2 runner.save_interval=2
 
-准备脚本校验官方分类器权重，并为十个 Spatial 任务各导出一个双视角初始观测。训练入口分别在 GPU 0、1、2 上运行 actor、rollout 和模拟器。每次更新从同一初始观测采样八条轨迹，每条最多执行 48 个动作。在入口打印的运行目录中，查看 ``train.log`` 里的两次优化更新和第 2 步保存的检查点。
+准备脚本校验官方分类器权重，并为十个 Spatial 任务各导出一个双视角初始观测。训练入口分别在 GPU 0、1、2 上运行 actor、rollout 和模拟器。每次更新从同一初始观测采样八条轨迹，每条最多执行 240 个动作。在入口打印的运行目录中，查看 ``train.log`` 里的两次优化更新和第 2 步保存的检查点。
+快速检查可在同一命令末尾加上 ``env.train.max_episode_steps=48 actor.global_batch_size=24``。
 
 从目标任务中选取尚未成功的关键帧。每个 GRPO 组从同一张图像和相同指令出发。
 奖励模型从双视角画面中裁出 160×160 的外部相机图像，缩放到 256×256 后预测成功概率。

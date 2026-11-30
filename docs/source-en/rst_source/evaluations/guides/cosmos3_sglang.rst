@@ -290,8 +290,9 @@ recipe loads its step-3000 Cosmos export from
 The setup verifies the published classifier checkpoint, then exports one
 two-camera reset for each of the ten Spatial tasks. The launcher uses GPUs 0,
 1 and 2 for the actor, rollout and simulator. Each update collects eight
-trajectories from one shared reset for up to 48 actions. Check the two optimizer
+trajectories from one shared reset for up to 240 actions. Check the two optimizer
 steps in ``train.log`` and the step-2 checkpoint under the printed run directory.
+For a shorter integration check, append ``env.train.max_episode_steps=48 actor.global_batch_size=24``.
 
 Choose unsolved keyframes from the target task. Each GRPO group starts from the
 same frame and instruction. The default classifier sees the external view

@@ -50,7 +50,7 @@ actor:
   training_backend: fsdp
   seed: 1140
   micro_batch_size: 2
-  global_batch_size: 24  # Eight environments, three 16-action chunks per rollout.
+  global_batch_size: 120  # Eight environments, fifteen 16-action chunks per rollout.
   model:
     model_type: cosmos3
     wovr:
@@ -132,7 +132,7 @@ env:
     total_num_envs: 8
     group_size: ${algorithm.group_size}
     rollout_epoch: 1
-    max_episode_steps: 48
+    max_episode_steps: 240
     max_steps_per_rollout_epoch: ${.max_episode_steps}
     auto_reset: false
     ignore_terminations: false
