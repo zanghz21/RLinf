@@ -120,8 +120,9 @@ def config(tmp_path):
             "task_index": 0,
             "episode_index": 1,
             "frame_index": frame,
+            "cosmos_action": [float(frame)] * 10,
         }
-        for frame, red in [(0, 10), (10, 40), (20, 255)]
+        for frame, red in [(0, 10), (10, 40), (20, 255), (21, 25), (22, 30), (23, 35), (24, 45)]
     ]
     pq.write_table(
         pa.Table.from_pylist(rows), tmp_path / "data/chunk-000/episode_000001.parquet"
@@ -458,7 +459,7 @@ def test_shared_backend_model_has_independent_sessions_and_version(config, simul
     assert env.backend.model.device.type == "cpu"
 
 
-def test_npy_kir_uses_final_native_keyframe(config, simulator, tmp_path):
+def test_npy_kir_keeps_reference_and_local_context(config, simulator, tmp_path):
     dataset_dir = tmp_path / "npy"
     dataset_dir.mkdir()
     frames = [
@@ -473,11 +474,43 @@ def test_npy_kir_uses_final_native_keyframe(config, simulator, tmp_path):
     config.dataset = None
     config.initial_image_path = str(dataset_dir)
     config.condition_frame_length = 5
+    config.num_frames = 9
+    simulator.temporal_factor = 4
     env = make_env(config, simulator)
     obs, _ = env.reset()
     assert obs["main_images"][0, 0, 0, 0].item() == pytest.approx(50, abs=1)
-    env.chunk_step(actions([[30] * 4] * 2))
-    assert simulator.omni.batches[0]["video"][0][0][:, 0].float().mean().item() == 50
+    env.chunk_step(actions([[30, 31, 32, 33]] * 2))
+    env.chunk_step(actions([[40] * 4] * 2))
+    first, second = simulator.omni.batches[::2]
+    assert first["video"][0][0][0, :5, 0, 0].tolist() == [10, 20, 30, 40, 50]
+    assert first["sequence_plan"][0].condition_frame_indexes_vision == [0, 1]
+    assert second["video"][0][0][0, :5, 0, 0].tolist() == [10, 30, 31, 32, 33]
+    assert second["action"][0][0][:4, 0].tolist() == [30, 31, 32, 33]
+
+
+def test_parquet_manifest_mixes_initial_and_kir_starts(config, simulator, tmp_path):
+    initial = {"episode_index": 1, "frame_index": 0}
+    middle = {"episode_index": 1, "frame_index": 24, "history_length": 4}
+    (tmp_path / "reset-manifest.json").write_text(
+        json.dumps({"keyframes": [initial, middle]})
+    )
+    config.dataset.keyframes = []
+    config.dataset.manifest = "reset-manifest.json"
+    config.condition_frame_length = 5
+    config.num_frames = 9
+    simulator.temporal_factor = 4
+    env = make_env(config, simulator)
+    assert len(env.dataset) == 2
+    env.reset()
+    obs, _ = env.reset(episode_indices=[0, 1])
+    assert obs["main_images"][:, 0, 0, 0].tolist() == [10, 45]
+    env.chunk_step(actions([[50] * 4] * 2))
+    initial_batch, kir_batch = simulator.omni.batches
+    assert initial_batch["video"][0][0][0, :5, 0, 0].tolist() == [10] * 5
+    assert kir_batch["video"][0][0][0, :5, 0, 0].tolist() == [10, 25, 30, 35, 45]
+    assert kir_batch["action"][0][0][:4, 0].tolist() == [21, 22, 23, 24]
+    config.enable_kir = False
+    assert len(make_env(config, simulator).dataset) == 1
 
 
 def test_existing_rlinf_resnet_checkpoint_contract(config, simulator, tmp_path):

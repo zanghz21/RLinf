@@ -50,7 +50,7 @@ def _decode_image(value: Any, dataset_root: Path) -> Image.Image:
 
 
 def load_lerobot_observation(
-    dataset_root: Path, episode_index: int, frame_index: int
+    dataset_root: Path, episode_index: int, frame_index: int, *, include_action: bool = False
 ) -> tuple[Image.Image, Image.Image, dict[str, Any]]:
     """Read one two-camera observation and its instruction from LeRobot v2.
 
@@ -58,10 +58,10 @@ def load_lerobot_observation(
         dataset_root: Dataset directory containing ``meta`` and episode Parquet files.
         episode_index: Dataset episode identifier, not a suite-local reset identifier.
         frame_index: Value of the episode's ``frame_index`` column.
+        include_action: Read the normalized Cosmos action that reached this frame.
 
     Returns:
-        External image, wrist image, and source metadata. Recorded actions and
-        robot state are not read.
+        External image, wrist image, and source metadata with optional action.
     """
     import pyarrow.parquet as pq
 
@@ -80,9 +80,12 @@ def load_lerobot_observation(
     episode_path = dataset_root / info["data_path"].format(
         episode_chunk=episode_index // chunk_size, episode_index=episode_index
     )
+    columns = ["image", "wrist_image", "task_index", "episode_index", "frame_index"]
+    if include_action:
+        columns.append("cosmos_action")
     table = pq.read_table(
         episode_path,
-        columns=["image", "wrist_image", "task_index", "episode_index", "frame_index"],
+        columns=columns,
         filters=[("frame_index", "=", frame_index)],
     )
     if table.num_rows != 1:
@@ -118,6 +121,8 @@ def load_lerobot_observation(
         "instruction": matches[0]["task"],
         "source_fps": source_fps,
     }
+    if include_action:
+        metadata["cosmos_action"] = row["cosmos_action"]
     return (
         _decode_image(row["image"], dataset_root),
         _decode_image(row["wrist_image"], dataset_root),

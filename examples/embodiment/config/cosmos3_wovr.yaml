@@ -125,9 +125,9 @@ env:
     wm_env_type: libero
     action_dim: ${actor.model.action_dim}
     chunk: ${actor.model.num_action_chunks}
-    num_frames: null  # Defaults to action_horizon + one conditioning frame.
+    num_frames: null  # Defaults to action_horizon + condition_frame_length.
     image_size: ${actor.model.image_size}
-    condition_frame_length: 1
+    condition_frame_length: 5  # One reference frame and four recent frames.
     seed: ${actor.seed}
     total_num_envs: 8
     group_size: ${algorithm.group_size}
@@ -140,18 +140,9 @@ env:
     reset_gripper_open: false
     enable_kir: true
     dataset:
-      root: ${oc.env:COSMOS3_PROJECT_DIR,..}/data/libero-spatial-wovr-resets
-      keyframes:
-        - {episode_index: 0, frame_index: 0}
-        - {episode_index: 1, frame_index: 0}
-        - {episode_index: 2, frame_index: 0}
-        - {episode_index: 3, frame_index: 0}
-        - {episode_index: 4, frame_index: 0}
-        - {episode_index: 5, frame_index: 0}
-        - {episode_index: 6, frame_index: 0}
-        - {episode_index: 7, frame_index: 0}
-        - {episode_index: 8, frame_index: 0}
-        - {episode_index: 9, frame_index: 0}
+      root: ${oc.env:COSMOS3_PROJECT_DIR,..}/data/libero-spatial-wovr-kir
+      manifest: reset-manifest.json
+      keyframes: []  # Set explicitly to override the manifest.
     use_rel_reward: true
     reward_coef: 1.0
     success_reward_threshold: 0.5

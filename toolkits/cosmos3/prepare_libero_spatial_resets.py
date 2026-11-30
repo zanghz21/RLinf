@@ -35,7 +35,14 @@ def png_cell(image: np.ndarray) -> dict:
         return {"path": None, "bytes": encoded.getvalue()}
 
 
-def export_resets(root: Path, seed: int, resets_per_task: int) -> None:
+def export_resets(
+    root: Path,
+    seed: int,
+    resets_per_task: int,
+    model_cfg=None,
+    action_stats_path: Path | None = None,
+    kir_frame: int = 24,
+) -> None:
     """Save two-camera observations and verify their policy inputs after readback."""
     import rlinf
     from rlinf.data.datasets.cosmos3_keyframes import Cosmos3KeyframeDataset
@@ -48,6 +55,14 @@ def export_resets(root: Path, seed: int, resets_per_task: int) -> None:
         {"group_size": 1, "total_num_envs": 1, "specific_reset_id": 0, "seed": seed}
     )
     cfg.video_cfg.save_video = False
+    if model_cfg is not None:
+        from rlinf.models import get_model
+
+        cfg.action_stats_path = str(action_stats_path)
+        cfg.action_normalization = "quantile_rot"
+        policy = get_model(model_cfg).eval()
+    else:
+        policy = None
     env = LiberoEnv(cfg, 1, seed_offset=0, total_num_processes=1, worker_info=None)
     try:
         tasks, episodes = [], []
@@ -61,6 +76,7 @@ def export_resets(root: Path, seed: int, resets_per_task: int) -> None:
                 ("task_index", pa.int64()),
                 ("episode_index", pa.int64()),
                 ("frame_index", pa.int64()),
+                ("cosmos_action", pa.list_(pa.float32(), 10)),
             ]
         )
         pattern = "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet"
@@ -75,41 +91,50 @@ def export_resets(root: Path, seed: int, resets_per_task: int) -> None:
                 obs, _ = env.reset(
                     reset_state_ids=np.array([offset + trial]), seed=[seed]
                 )
-                external = obs["main_images"].cpu().numpy()
-                wrist = obs["wrist_images"].cpu().numpy()
-                if external.shape != (1, 256, 256, 3) or wrist.shape != external.shape:
-                    raise ValueError(
-                        f"Unexpected LIBERO camera shapes {external.shape}, {wrist.shape}"
-                    )
                 instruction = env.task_suite.get_task(task).language
                 if obs["task_descriptions"] != [instruction]:
                     raise ValueError(f"Task {task} returned {obs['task_descriptions']}")
                 if trial == 0:
                     tasks.append({"task_index": task, "task": instruction})
-                episode = len(episodes)
-                row = {
-                    "image": png_cell(external[0]),
-                    "wrist_image": png_cell(wrist[0]),
-                    "episode_index": episode,
-                    "task_index": task,
-                    "frame_index": 0,
-                }
+                episode = task * resets_per_task + trial
+                observations = [(0, obs, np.zeros(10, dtype=np.float32))]
+                if policy is not None:
+                    observations.extend(capture_kir(env, policy, obs, seed, kir_frame))
+                rows, hashes = [], []
+                for frame, obs, action in observations:
+                    external = obs["main_images"].cpu().numpy()
+                    wrist = obs["wrist_images"].cpu().numpy()
+                    if external.shape != (1, 256, 256, 3) or wrist.shape != external.shape:
+                        raise ValueError(
+                            f"Unexpected LIBERO camera shapes {external.shape}, {wrist.shape}"
+                        )
+                    rows.append(
+                        {
+                            "image": png_cell(external[0]),
+                            "wrist_image": png_cell(wrist[0]),
+                            "episode_index": episode,
+                            "task_index": task,
+                            "frame_index": frame,
+                            "cosmos_action": action.tolist(),
+                        }
+                    )
+                    canvas = prepare_libero_canvases(external, wrist, 320, 192)[0]
+                    hashes.append(hashlib.sha256(canvas.tobytes()).hexdigest())
                 output = root / pattern.format(
                     episode_chunk=episode // 1000, episode_index=episode
                 )
                 output.parent.mkdir(parents=True, exist_ok=True)
-                pq.write_table(pa.Table.from_pylist([row], schema=schema), output)
-                expected = prepare_libero_canvases(external, wrist, 320, 192)[0]
-                digest = hashlib.sha256(expected.tobytes()).hexdigest()
-                episodes.append(
-                    {
-                        "episode_index": episode,
-                        "task_index": task,
-                        "reset_index": trial,
-                        "frame_index": 0,
-                        "canvas_sha256": digest,
-                    }
-                )
+                pq.write_table(pa.Table.from_pylist(rows, schema=schema), output)
+                for row, digest in zip(rows, hashes, strict=True):
+                    episodes.append(
+                        {
+                            "episode_index": episode,
+                            "task_index": task,
+                            "reset_index": trial,
+                            "frame_index": row["frame_index"],
+                            "canvas_sha256": digest,
+                        }
+                    )
                 print(f"Rendered {episode}: {instruction} (reset {trial})", flush=True)
             offset += count
     finally:
@@ -128,7 +153,8 @@ def export_resets(root: Path, seed: int, resets_per_task: int) -> None:
     )
     (meta / "tasks.jsonl").write_text("".join(json.dumps(row) + "\n" for row in tasks))
     keyframes = [
-        {"episode_index": row["episode_index"], "frame_index": 0} for row in episodes
+        {"episode_index": row["episode_index"], "frame_index": row["frame_index"]}
+        for row in episodes
     ]
     dataset = Cosmos3KeyframeDataset(
         OmegaConf.create({"root": str(root), "keyframes": keyframes}), [192, 320]
@@ -159,9 +185,46 @@ def export_resets(root: Path, seed: int, resets_per_task: int) -> None:
         "verified_keyframes": len(dataset),
         "renderer": os.environ.get("MUJOCO_GL"),
         "episodes": episodes,
-        "keyframes": keyframes,
+        "keyframes": [
+            dict(row, history_length=4) if row["frame_index"] == kir_frame else row
+            for row in keyframes
+            if row["frame_index"] in (0, kir_frame)
+        ],
+        "kir_frame": kir_frame if policy is not None else None,
+        "kir_policy_model": model_cfg.model_path if policy is not None else None,
     }
     (root / "reset-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+def capture_kir(env, policy, obs, seed: int, kir_frame: int):
+    """Run the base policy in LIBERO and return four consecutive observed transitions."""
+    import torch
+
+    from rlinf.envs.action_utils import prepare_actions
+
+    torch.manual_seed(seed)
+    history = []
+    frame = 0
+    while frame < kir_frame:
+        actions, _ = policy.predict_action_batch(obs, mode="eval")
+        controls = prepare_actions(
+            actions,
+            env_type="libero",
+            model_type="cosmos3",
+            num_action_chunks=policy.num_action_chunks,
+            action_dim=10,
+            env_cfg=env.cfg,
+        )
+        for local, action in enumerate(controls[0]):
+            frame += 1
+            obs, _, terminated, _, _ = env.step(action[None], auto_reset=False)
+            if terminated[0]:
+                raise ValueError(f"LIBERO episode already succeeded at frame {frame}")
+            if frame > kir_frame - 4:
+                history.append((frame, obs, actions[0, local].float().cpu().numpy()))
+            if frame == kir_frame:
+                break
+    return history
 
 
 def main():
@@ -169,9 +232,20 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--seed", type=int, default=1140)
     parser.add_argument("--resets-per-task", type=int, default=1)
+    parser.add_argument("--model-config", type=Path, help="WoVR YAML for KIR capture.")
+    parser.add_argument("--action-stats", type=Path)
+    parser.add_argument("--kir-frame", type=int, default=24)
     args = parser.parse_args()
     if args.resets_per_task < 1:
         parser.error("--resets-per-task must be positive")
+    if bool(args.model_config) != bool(args.action_stats):
+        parser.error("KIR capture requires both --model-config and --action-stats")
+    if args.kir_frame < 4:
+        parser.error("--kir-frame must allow four transitions after the initial frame")
+    model_cfg = None
+    if args.model_config:
+        model_cfg = OmegaConf.load(args.model_config).actor.model
+        model_cfg.wovr.lora_enabled = False
     destination = args.output.resolve()
     if destination.exists():
         parser.error(f"Output already exists: {destination}")
@@ -181,7 +255,14 @@ def main():
     ) as work:
         staging = Path(work) / "data"
         staging.mkdir()
-        export_resets(staging, args.seed, args.resets_per_task)
+        export_resets(
+            staging,
+            args.seed,
+            args.resets_per_task,
+            model_cfg,
+            args.action_stats,
+            args.kir_frame,
+        )
         staging.rename(destination)
     print(f"Verified and published {destination}")
 

@@ -49,9 +49,9 @@ class _WoVRSuccessProbability(torch.nn.Module):
 class Cosmos3Backend:
     """Hold one frozen simulator with the policy's ``omni.*`` weight namespace.
 
-    WorldModelEnv owns resets, rewards, and episode endings. A session keeps
-    the last canvas and its instruction. KIR windows initialize that canvas
-    from their final keyframe; Cosmos conditions on one image per chunk.
+    WorldModelEnv owns resets, rewards, and episode endings. For a five-frame
+    window the session retains the reference and the most recent four frames
+    with their incoming actions across chunks.
     """
 
     supports_kir = True
@@ -83,10 +83,12 @@ class Cosmos3Backend:
             self.action_horizon = self.chunk
         if self.chunk > self.action_horizon:
             raise ValueError("Cosmos env.chunk must be at most action_horizon")
-        if cfg.get("num_frames") not in (None, self.action_horizon + 1):
+        if cfg.get("num_frames") not in (
+            None, self.action_horizon + self.condition_frame_length
+        ):
             raise ValueError(
                 "Cosmos num_frames must equal the predicted chunk length "
-                "(action_horizon) + one conditioning image"
+                "(action_horizon) plus the condition window"
             )
         if "device" in model_cfg and torch.device(model_cfg["device"]) != device:
             raise ValueError(
@@ -104,6 +106,8 @@ class Cosmos3Backend:
             .eval()
             .requires_grad_(False)
         )
+        if self.condition_frame_length not in (1, 1 + self.model.temporal_factor):
+            raise ValueError("Cosmos condition window must be one image or one reference plus a VAE block")
         self.weight_version = 0
         self._sessions: dict[int, dict[str, Any]] = {}
 
@@ -113,7 +117,12 @@ class Cosmos3Backend:
         if cfg.get("dataset") is not None:
             from rlinf.data.datasets.cosmos3_keyframes import Cosmos3KeyframeDataset
 
-            return Cosmos3KeyframeDataset(cfg.dataset, cfg.image_size)
+            return Cosmos3KeyframeDataset(
+                cfg.dataset,
+                cfg.image_size,
+                enable_kir=cfg.get("enable_kir", True),
+                condition_frame_length=cfg.condition_frame_length,
+            )
         from rlinf.data.datasets.world_model import NpyTrajectoryDatasetWrapper
 
         dataset = NpyTrajectoryDatasetWrapper(
@@ -195,28 +204,38 @@ class Cosmos3Backend:
         seeds: Sequence[int],
         instructions: Sequence[str] | None = None,
     ) -> None:
-        """Start each slot from the final frame of its KIR condition window."""
+        """Start each slot with a reference and its optional local history."""
         if instructions is None or not (
             len(env_ids) == len(init_frames) == len(seeds) == len(instructions)
         ):
             raise ValueError(
                 "Cosmos sessions require one condition window, seed, and instruction per slot"
             )
+        history_length = self.condition_frame_length - 1
+        if history_length and (
+            init_actions.shape != (len(env_ids), self.condition_frame_length, 10)
+            or not torch.isfinite(init_actions).all()
+        ):
+            raise ValueError("Expected finite native actions for the condition window")
         sessions = {}
         for row, env_id in enumerate(env_ids):
-            frame = init_frames[row][-1]
-            expected = (3, 1, *self.image_size)
-            if tuple(frame.shape) != expected or not torch.isfinite(frame).all():
+            frames = torch.stack(list(init_frames[row]))
+            expected = (self.condition_frame_length, 3, 1, *self.image_size)
+            if tuple(frames.shape) != expected or not torch.isfinite(frames).all():
                 raise ValueError(
-                    f"Expected a finite Cosmos condition frame {expected}, got {frame.shape}"
+                    f"Expected a finite Cosmos condition window {expected}, got {frames.shape}"
                 )
-            image = (
-                ((frame[:, 0].float().cpu().clamp(-1, 1) + 1) * 127.5)
+            pixels = (
+                ((frames[:, :, 0].float().cpu().clamp(-1, 1) + 1) * 127.5)
                 .round()
                 .to(torch.uint8)
+                .permute(0, 2, 3, 1)
+                .numpy()
             )
             sessions[int(env_id)] = {
-                "image": image.permute(1, 2, 0).numpy(),
+                "context": pixels,
+                "history_actions": init_actions[row, 1:].detach().float().cpu().clone()
+                if history_length else None,
                 "prompt": augment_prompt(instructions[row]),
                 "seed": int(seeds[row]),
                 "step": 0,
@@ -247,6 +266,7 @@ class Cosmos3Backend:
         # Another train/eval environment can offload this shared module independently.
         self.onload()
         videos = []
+        context_length = self.condition_frame_length
         for row, env_id in enumerate(ids):
             session = self._sessions[env_id]
             seed = int(
@@ -258,20 +278,35 @@ class Cosmos3Backend:
                     ]
                 ).generate_state(1)[0]
             )
+            context = session["context"]
             frames = self.model.generate_dynamics(
-                session["image"], session["prompt"], actions[row], seed
+                context if context_length > 1 else context[0],
+                session["prompt"],
+                actions[row],
+                seed,
+                history_actions=session["history_actions"],
             )
-            expected_frames = (self.action_horizon + 1, *self.image_size, 3)
+            expected_frames = (self.action_horizon + context_length, *self.image_size, 3)
             if frames.dtype != np.uint8 or frames.shape != expected_frames:
                 raise ValueError(
                     f"Expected Cosmos RGB uint8 frames {expected_frames}, got {frames.shape}/{frames.dtype}"
                 )
             # The full predicted plan conditions dynamics. Reward and the next
             # policy observation use only the portion the environment executes.
-            videos.append(frames[1 : self.chunk + 1].copy())
-        for env_id, video in zip(ids, videos, strict=True):
-            self._sessions[env_id]["image"] = video[-1].copy()
-            self._sessions[env_id]["step"] += 1
+            videos.append(frames[context_length : context_length + self.chunk].copy())
+        for row, (env_id, video) in enumerate(zip(ids, videos, strict=True)):
+            session = self._sessions[env_id]
+            history_length = context_length - 1
+            if history_length:
+                context = session["context"]
+                tail = np.concatenate((context[1:], video))[-history_length:]
+                session["context"] = np.concatenate((context[:1], tail))
+                session["history_actions"] = torch.cat(
+                    (session["history_actions"], actions[row, : self.chunk])
+                )[-history_length:]
+            else:
+                session["context"] = video[-1:].copy()
+            session["step"] += 1
         return (
             torch.from_numpy(np.stack(videos))
             .permute(0, 4, 1, 2, 3)

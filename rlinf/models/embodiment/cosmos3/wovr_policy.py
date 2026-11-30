@@ -240,6 +240,7 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
             raise ValueError(
                 f"action_horizon must be divisible by the VAE temporal factor {temporal_factor}"
             )
+        self.temporal_factor = temporal_factor
         spatial_factor = int(
             getattr(
                 getattr(omni, "tokenizer_vision_gen", None),
@@ -427,7 +428,12 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         return cls(omni, for_simulation=for_simulation, **options)
 
     def _build_batch(
-        self, image: np.ndarray, prompt: str, actions: torch.Tensor | None = None
+        self,
+        image: np.ndarray,
+        prompt: str,
+        actions: torch.Tensor | None = None,
+        *,
+        history_actions: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         from cosmos_framework.data.generator.action.utils.action_processing import (
             ActionProcessingRecord,
@@ -444,10 +450,12 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
             build_sequence_plan_from_mode,
         )
 
-        image = np.asarray(image)
-        if image.dtype != np.uint8 or image.ndim != 3 or image.shape[-1] != 3:
-            raise ValueError("Expected an RGB uint8 observation [height,width,3]")
-        height, width = image.shape[:2]
+        context = np.asarray(image)
+        if context.ndim == 3:
+            context = context[None]
+        if context.dtype != np.uint8 or context.ndim != 4 or context.shape[-1] != 3:
+            raise ValueError("Expected RGB uint8 context [frames,height,width,3]")
+        context_length, height, width, _ = context.shape
         if (
             min(height, width) <= 0
             or height % self.spatial_multiple
@@ -459,10 +467,21 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("Expected a nonempty task prompt")
         dynamics = actions is not None
+        if history_actions is None:
+            if context_length != 1:
+                raise ValueError("Multi-frame Cosmos context requires history actions")
+        else:
+            if not dynamics or context_length != 1 + self.temporal_factor:
+                raise ValueError("Cosmos dynamics require one reference plus a VAE block")
+            history_actions = torch.as_tensor(history_actions).detach().float().cpu()
+            if history_actions.shape != (context_length - 1, self.raw_action_dim):
+                raise ValueError("Expected one native Cosmos action per context transition")
         mode = "forward_dynamics" if dynamics else "wam"
-        frames = self.action_horizon + 1
-        video = torch.from_numpy(image.copy()).permute(2, 0, 1).unsqueeze(1)
-        video = video.repeat(1, frames, 1, 1)
+        frames = self.action_horizon + context_length
+        prefix = torch.from_numpy(context.copy()).permute(3, 0, 1, 2)
+        video = torch.cat(
+            (prefix, prefix[:, -1:].expand(-1, self.action_horizon, -1, -1)), dim=1
+        )
         if actions is None:
             actions = torch.zeros(self.action_horizon, self.raw_action_dim)
         actions = torch.as_tensor(actions).detach().float().cpu()
@@ -470,6 +489,8 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
             raise ValueError(
                 f"Expected actions {(self.action_horizon, self.raw_action_dim)}, got {actions.shape}"
             )
+        if history_actions is not None:
+            actions = torch.cat((history_actions, actions))
         if not torch.isfinite(actions).all():
             raise ValueError("Actions must be finite")
         padded_actions = pad_action_to_max_dim(actions, self.omni.config.max_action_dim)
@@ -489,6 +510,11 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         record = ActionProcessingRecord(
             raw_action_dim=self.raw_action_dim, action_normalizer=None
         )
+        plan = build_sequence_plan_from_mode(
+            mode=mode, video_length=frames, action_length=len(actions), has_text=True
+        )
+        if history_actions is not None:
+            plan.condition_frame_indexes_vision = [0, 1]
         return {
             self.omni.input_video_key: [[video]],
             self.omni.input_caption_key: [
@@ -502,14 +528,7 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
             "conditioning_fps_action": [torch.tensor(self.action_fps)],
             "image_size": size.unsqueeze(0).to(self.device),
             "domain_id": [torch.tensor(get_domain_id(self.domain_name))],
-            "sequence_plan": [
-                build_sequence_plan_from_mode(
-                    mode=mode,
-                    video_length=frames,
-                    action_length=self.action_horizon,
-                    has_text=True,
-                )
-            ],
+            "sequence_plan": [plan],
         }
 
     @torch.no_grad()
@@ -862,10 +881,14 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         prompt: str,
         actions: torch.Tensor | np.ndarray,
         seed: int,
+        *,
+        history_actions: torch.Tensor | None = None,
     ) -> np.ndarray:
-        """Generate [horizon+1,height,width,3] uint8 frames conditioned on actions."""
+        """Generate a uint8 clip, including the context prefix and future frames."""
         self.eval()
-        batch = self._build_batch(image, prompt, torch.as_tensor(actions))
+        batch = self._build_batch(
+            image, prompt, torch.as_tensor(actions), history_actions=history_actions
+        )
         with self._device_context():
             generated = self.omni.generate_samples_from_batch(
                 batch,
@@ -883,7 +906,8 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
             latent = latent.unsqueeze(0)
         with self._device_context():
             video = self.omni.decode(latent).float()
-        expected = (1, 3, self.action_horizon + 1, *image.shape[:2])
+        context_length = 1 if history_actions is None else len(image)
+        expected = (1, 3, self.action_horizon + context_length, *image.shape[-3:-1])
         if tuple(video.shape) != expected or not torch.isfinite(video).all():
             raise ValueError(
                 f"Expected finite decoded video {expected}, got {video.shape}"
