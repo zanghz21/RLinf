@@ -66,7 +66,9 @@ class Cosmos3KeyframeDataset(Dataset):
         if history:
             window = []
             for context_frame in range(frame - history + 1, frame + 1):
-                item, task = self._read_frame(episode, context_frame, include_action=True)
+                item, task = self._read_frame(
+                    episode, context_frame, include_action=True
+                )
                 if task != instruction:
                     raise ValueError("KIR context and reference must share a task")
                 window.append(item)
