@@ -32,11 +32,14 @@ class ParallelT34Task:
         control_dt: float = 1.0 / 30,
         time_limit: float = 45.0,
         max_episode_steps: int = 0,
+        *,
+        sparse_reward: bool = False,
     ) -> None:
         from handson.sim.isaaclab import ycb01_semantics
 
         self.rules = ycb01_semantics
         self.device = torch.device(device)
+        self.sparse_reward = sparse_reward
         self.gate_debounce_ticks = math.ceil(
             (ycb01_semantics.YCB01_GATE_DEBOUNCE_S - 1e-12) / sim_dt
         )
@@ -200,13 +203,14 @@ class ParallelT34Task:
         self.gate_start[ids] = torch.stack(
             [layouts[name][:, :3] for name in rules.YCB01_GATE_BODY_NAMES], dim=1
         ).double()
-        cosine, sine = self._gate_axes(frame)
-        exit_point = frame[:, :3].clone()
-        exit_point[:, 0] -= sine * rules.YCB01_FULL_PASS_LOCAL_Y_THRESHOLD_M
-        exit_point[:, 1] += cosine * rules.YCB01_FULL_PASS_LOCAL_Y_THRESHOLD_M
-        exit_point[:, 2] += rules.YCB01_BALL_RADIUS_M
-        self.exit_point[ids] = exit_point
-        self.last_distance[ids] = self._distance(observation, exit_point)
+        if not self.sparse_reward:
+            cosine, sine = self._gate_axes(frame)
+            exit_point = frame[:, :3].clone()
+            exit_point[:, 0] -= sine * rules.YCB01_FULL_PASS_LOCAL_Y_THRESHOLD_M
+            exit_point[:, 1] += cosine * rules.YCB01_FULL_PASS_LOCAL_Y_THRESHOLD_M
+            exit_point[:, 2] += rules.YCB01_BALL_RADIUS_M
+            self.exit_point[ids] = exit_point
+            self.last_distance[ids] = self._distance(observation, exit_point)
         local = self._gate_xy(observation[:, 52:55], frame)
         self.previous_local[ids] = local
         self.start_seen[ids] = local[:, 1] <= -(
@@ -312,12 +316,15 @@ class ParallelT34Task:
     def transition(
         self, observation: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return shaped reward, termination, truncation and native success per row."""
+        """Return reward, termination, truncation and native success per row."""
         self.steps += 1
         success = self.full_passed & (self.failure == 0)
         terminated = success | (self.failure != 0)
         truncated = (self.steps >= self.step_limit) & ~terminated
-        distance = self._distance(observation, self.exit_point)
-        reward = (success + (self.last_distance - distance)).float()
-        self.last_distance = distance
+        if self.sparse_reward:
+            reward = success.float()
+        else:
+            distance = self._distance(observation, self.exit_point)
+            reward = (success + (self.last_distance - distance)).float()
+            self.last_distance = distance
         return reward, terminated, truncated, success

@@ -28,12 +28,18 @@ class HandsOnBatchTask:
         task_id: str = "t34_roll_ball_through_gate",
         video_size: tuple[int, int] | None = None,
         scene_asset_dir: str | None = None,
+        reward_mode: str = "shaped",
     ) -> None:
         if task_id != "t34_roll_ball_through_gate":
             raise ValueError(f"Expected t34_roll_ball_through_gate, got {task_id}")
         if num_envs < 1 or max_episode_steps < 0:
             raise ValueError(
                 f"Invalid batch size {num_envs} or episode limit {max_episode_steps}"
+            )
+
+        if reward_mode not in ("shaped", "sparse"):
+            raise ValueError(
+                f"T34 reward_mode must be shaped or sparse, got {reward_mode!r}"
             )
 
         from rlinf.envs.sim.handson.parallel_control import ParallelControl
@@ -60,6 +66,7 @@ class HandsOnBatchTask:
             control_dt=self.scene.control_dt,
             time_limit=self.scene.time_limit,
             max_episode_steps=max_episode_steps,
+            sparse_reward=reward_mode == "sparse",
         )
 
     def observation(self, poses: dict[str, torch.Tensor]) -> torch.Tensor:

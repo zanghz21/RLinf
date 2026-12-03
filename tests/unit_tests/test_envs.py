@@ -916,7 +916,8 @@ def test_handson_layout_accepts_last_robot_clear_attempt():
         batch.sample_layout([seed], 0.89, np.vstack((points, balls[-1])))
 
 
-def test_handson_batched_events_match_original_substep_checker():
+@pytest.mark.parametrize("sparse_reward", [False, True])
+def test_handson_batched_events_match_original_substep_checker(sparse_reward):
     pytest.importorskip("handson")
     from handson.sim.isaaclab import ycb01_semantics as rules
     from handson.sim.isaaclab.abc_collection_env import HandsOnABCIsaacLabEnv
@@ -924,7 +925,7 @@ def test_handson_batched_events_match_original_substep_checker():
     from rlinf.envs.sim.handson.parallel_task import ParallelT34Task
 
     n = 8
-    batch = ParallelT34Task(n, "cpu", max_episode_steps=5)
+    batch = ParallelT34Task(n, "cpu", max_episode_steps=5, sparse_reward=sparse_reward)
     layouts = batch.sample_layout(range(n), 0.89, np.zeros((1, 3)))
     poses = {key: value.clone() for key, value in layouts.items()}
     ball = poses[rules.YCB01_BALL_NAME]
@@ -1002,8 +1003,10 @@ def test_handson_batched_events_match_original_substep_checker():
 
         if tick % 4 == 3:
             obs[:, 52:] = ball[:, :3]
-            _, terminated, truncated, success = batch.transition(obs)
+            reward, terminated, truncated, success = batch.transition(obs)
             assert success.tolist() == [env._compute_success_now() for env in oracles]
+            if sparse_reward:
+                torch.testing.assert_close(reward, success.float())
             assert terminated.tolist() == [
                 env._compute_success_now() or env._compute_failure() for env in oracles
             ]
