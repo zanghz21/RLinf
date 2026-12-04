@@ -1,0 +1,40 @@
+defaults:
+  - cosmos3_wovr_edge_third
+  - _self_
+
+cluster:
+  component_placement:
+    rollout: 1
+    env: 2-3
+
+runner:
+  task_type: embodied_eval
+  only_eval: true
+  logger:
+    experiment_name: cosmos3_wovr_edge_third_rollout
+
+actor:
+  model:
+    wovr:
+      lora_enabled: false
+    num_inference_steps: 4
+    shift: 1
+
+rollout:
+  model: ${actor.model}
+
+cosmos:
+  simulator:
+    num_inference_steps: 30
+    shift: 10
+
+env:
+  train:
+    total_num_envs: 16
+    rollout_epoch: 2
+    video_cfg:
+      save_video: true
+      fps: ${actor.model.fps}
+      info_on_video: false
+      video_base_dir: ${runner.logger.log_path}/video/rollout
+  eval: ${env.train}

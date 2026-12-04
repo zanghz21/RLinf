@@ -33,6 +33,8 @@ from rlinf.envs.action_utils import prepare_actions
 from rlinf.envs.sim.world_model.backend.cosmos3 import Cosmos3Backend
 from rlinf.envs.sim.world_model.env import WorldModelEnv
 from rlinf.envs.sim.world_model.registry import get_backend
+from rlinf.envs.wrappers.record_video import RecordVideo
+from rlinf.models.embodiment.cosmos3.closed_loop_io import read_video_frames
 from rlinf.models.embodiment.cosmos3.wovr_policy import Cosmos3WoVRPolicy
 from rlinf.scheduler import Worker
 
@@ -209,6 +211,32 @@ def test_grouped_keyframes_feed_native_canvas_and_raw_task(config, simulator):
         not parameter.requires_grad for parameter in env.reward_model.parameters()
     )
     assert get_backend("cosmos3") is Cosmos3Backend
+
+
+def test_video_records_every_generated_frame(config, simulator, tmp_path):
+    config.video_cfg = {
+        "save_video": True,
+        "video_base_dir": str(tmp_path / "video"),
+        "info_on_video": False,
+        "fps": 20,
+    }
+    recorder = RecordVideo(make_env(config, simulator), config.video_cfg)
+    try:
+        recorder.reset()
+        result = recorder.chunk_step(actions([[20, 30, 40, 50]] * 2))
+        assert "rollout_video_frames" not in result[4][-1]
+        assert [int(frame[0, 0, 0]) for frame in recorder.render_images] == [
+            10,
+            20,
+            30,
+            40,
+            50,
+        ]
+        recorder.flush_video()
+        video = read_video_frames(tmp_path / "video/seed_17/0.mp4")
+        assert len(video) == 5
+    finally:
+        recorder.close()
 
 
 def test_reset_seeds_are_reproducible_and_distinct_per_slot_epoch_rank(
@@ -496,7 +524,10 @@ def test_npy_kir_keeps_reference_and_local_context(config, simulator, tmp_path):
     assert second["action"][0][0][:4, 0].tolist() == [30, 31, 32, 33]
 
 
-def test_parquet_manifest_mixes_initial_and_kir_starts(config, simulator, tmp_path):
+@pytest.mark.parametrize("camera_mode", ["concat_view", "image"])
+def test_parquet_manifest_mixes_initial_and_kir_starts(
+    config, simulator, tmp_path, camera_mode
+):
     initial = {"episode_index": 1, "frame_index": 0}
     other_initial = {"episode_index": 1, "frame_index": 10}
     middle = {"episode_index": 1, "frame_index": 24, "history_length": 4}
@@ -508,6 +539,7 @@ def test_parquet_manifest_mixes_initial_and_kir_starts(config, simulator, tmp_pa
     config.dataset.kir_sampling_fraction = 0.5
     config.condition_frame_length = 5
     config.num_frames = 9
+    config.model_cfg.camera_mode = camera_mode
     simulator.temporal_factor = 4
     env = make_env(config, simulator)
     assert len(env.dataset) == 3
@@ -525,6 +557,10 @@ def test_parquet_manifest_mixes_initial_and_kir_starts(config, simulator, tmp_pa
     assert initial_batch["video"][0][0][0, :5, 0, 0].tolist() == [10] * 5
     assert kir_batch["video"][0][0][0, :5, 0, 0].tolist() == [10, 25, 30, 35, 45]
     assert kir_batch["action"][0][0][:4, 0].tolist() == [21, 22, 23, 24]
+    if camera_mode == "image":
+        assert kir_batch["video"][0][0][0, :5, 0, 16].tolist() == [10, 25, 30, 35, 45]
+        assert kir_batch["prompt"] == ["move the bowl"]
+        assert env.reward_model.calls[-1][0].shape[-2:] == (16, 32)
     config.enable_kir = False
     initial_only = make_env(config, simulator).dataset
     assert len(initial_only) == 2

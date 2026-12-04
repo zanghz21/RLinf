@@ -28,9 +28,20 @@ from rlinf.models.embodiment.cosmos3.closed_loop_io import (
 class Cosmos3KeyframeDataset(Dataset):
     """Expose curated LeRobot observations as WorldModelEnv reset samples."""
 
-    def __init__(self, cfg, image_size, *, enable_kir=True, condition_frame_length=1):
+    def __init__(
+        self,
+        cfg,
+        image_size,
+        *,
+        enable_kir=True,
+        condition_frame_length=1,
+        camera_mode="concat_view",
+    ):
         self.root = Path(cfg.root)
         self.height, self.width = image_size
+        if camera_mode not in ("image", "concat_view"):
+            raise ValueError(f"Unknown Cosmos3 camera_mode {camera_mode!r}")
+        self.include_wrist = camera_mode == "concat_view"
         rows = cfg.get("keyframes")
         if not rows and cfg.get("manifest"):
             rows = json.loads((self.root / cfg.manifest).read_text())["keyframes"]
@@ -89,7 +100,11 @@ class Cosmos3KeyframeDataset(Dataset):
 
     def _read_frame(self, episode, frame, *, include_action=False):
         external, wrist, metadata = load_lerobot_observation(
-            self.root, episode, frame, include_action=include_action
+            self.root,
+            episode,
+            frame,
+            include_action=include_action,
+            include_wrist=self.include_wrist,
         )
         canvas, _ = prepare_canvas(external, wrist, self.width, self.height)
         image = torch.from_numpy(np.array(canvas)).permute(2, 0, 1).float().div_(255)

@@ -69,6 +69,18 @@ The default configuration places the FSDP actor, rollout worker and world-model 
 
 The [English guide](../../docs/source-en/rst_source/evaluations/guides/cosmos3_sglang.rst) and [Chinese guide](../../docs/source-zh/rst_source/evaluations/guides/cosmos3_sglang.rst) include the native SDK revision, asset requirements and commands for both weight modes.
 
+### Third-person Cosmos3 Edge
+
+On baidu-h800, launch the [single-view recipe](../../examples/embodiment/config/cosmos3_wovr_edge_third.yaml) from the RLinf checkout:
+
+```bash
+bash examples/embodiment/run_cosmos3_wovr.sh --config-name cosmos3_wovr_edge_third
+```
+
+The recipe initializes the actor, rollout, and shared simulator from the online tensors in the step-3000 SFT checkpoint. `actor.model.model_path` supplies the native config and processor. Set `COSMOS3_EDGE_THIRD_SFT_WEIGHTS` to select another compatible `full_weights.pt`. The actor attaches native LoRA after the restore. Initial resets, KIR history, generated observations, and the reward classifier use the full 256×256 third-person view.
+
+Set `runner.val_check_interval` to a positive number of updates to enable periodic evaluation in LIBERO physics. The evaluation uses Euler Flow ODE with four steps and shift 1. Training retains per-step action exploration for GRPO. Set `COSMOS3_EDGE_THIRD_ACTION_STATS` to override the checkpoint's LIBERO action statistics.
+
 ## GRPO in LIBERO-Spatial
 
 To use LIBERO physics and task-success rewards, set `actor.model.model_path` and `env.train.action_stats_path` in the [LIBERO training configuration](../../examples/embodiment/config/libero_spatial_grpo_cosmos3.yaml), then run:

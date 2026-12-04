@@ -76,6 +76,7 @@ class Cosmos3Backend:
         if type(cfg.get("share_weights", False)) is not bool:
             raise ValueError("Cosmos share_weights must be a boolean")
         model_cfg = OmegaConf.to_container(cfg.model_cfg, resolve=True)
+        self.camera_mode = model_cfg.get("camera_mode", "concat_view")
         if model_cfg.setdefault("num_action_chunks", self.chunk) != self.chunk:
             raise ValueError("Cosmos model_cfg.num_action_chunks must equal env.chunk")
         self.action_horizon = model_cfg.get("action_horizon")
@@ -125,6 +126,9 @@ class Cosmos3Backend:
                 cfg.image_size,
                 enable_kir=cfg.get("enable_kir", True),
                 condition_frame_length=cfg.condition_frame_length,
+                camera_mode=OmegaConf.select(
+                    cfg, "model_cfg.camera_mode", default="concat_view"
+                ),
             )
         from rlinf.data.datasets.world_model import NpyTrajectoryDatasetWrapper
 
@@ -176,6 +180,10 @@ class Cosmos3Backend:
             raise ValueError(
                 "reward_model.camera_view must be canvas, external, or wrist"
             )
+        if self.camera_mode == "image":
+            if view == "wrist":
+                raise ValueError("Single-view Cosmos dynamics have no wrist camera")
+            view = "canvas"
         if view != "canvas":
             height, width = self.cfg.reward_model.get(
                 "view_size", [images.shape[-2], images.shape[-1] // 2]
@@ -240,7 +248,9 @@ class Cosmos3Backend:
                 "history_actions": init_actions[row, 1:].detach().float().cpu().clone()
                 if history_length
                 else None,
-                "prompt": augment_prompt(instructions[row]),
+                "prompt": augment_prompt(
+                    instructions[row], camera_mode=self.camera_mode
+                ),
                 "seed": int(seeds[row]),
                 "step": 0,
             }

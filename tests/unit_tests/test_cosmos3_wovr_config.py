@@ -43,6 +43,7 @@ def test_embodied_config_routes_cosmos_weights(wovr_recipe, shared):
     overrides = [
         "actor.model.model_path=policy",
         "actor.model.native_config_path=policy.json",
+        "actor.model.sft_weights_path=online.pt",
         "actor.model.wovr.lora_enabled=true",
     ]
     if not shared:
@@ -68,6 +69,7 @@ def test_embodied_config_routes_cosmos_weights(wovr_recipe, shared):
     assert cfg.env.train.model_cfg.native_config_path == (
         "policy.json" if shared else None
     )
+    assert cfg.env.train.model_cfg.sft_weights_path == ("online.pt" if shared else None)
     assert cfg.env.train.model_cfg.raw_action_dim == cfg.actor.model.action_dim == 10
 
 
@@ -123,6 +125,44 @@ def test_native_libero_grpo_recipe(wovr_recipe):
         assert "model_cfg" not in env and "share_weights" not in env
     cfg.env.train.task_suite_name = "libero_goal"
     assert cfg.env.eval.task_suite_name == "libero_goal"
+
+
+def test_third_person_wovr_routes_single_view_and_physics_eval(wovr_recipe):
+    cfg = validate_cfg(
+        wovr_recipe(
+            "actor.model.sft_weights_path=online.pt",
+            "env.eval.action_stats_path=stats.json",
+            "runner.val_check_interval=1",
+            config_name="cosmos3_wovr_edge_third",
+        )
+    )
+    assert cfg.actor.model.camera_mode == cfg.env.train.model_cfg.camera_mode == "image"
+    assert cfg.actor.model.eval_flow_ode and cfg.actor.model.noise_std == 0.3
+    assert cfg.env.train.model_cfg.sft_weights_path == "online.pt"
+    assert cfg.env.train.image_size == [256, 256]
+    assert (
+        cfg.env.train.enable_kir and cfg.env.train.reward_model.camera_view == "canvas"
+    )
+    assert (
+        cfg.env.eval.env_type == "libero"
+        and cfg.env.eval.action_stats_path == "stats.json"
+    )
+    assert cfg.env.eval.use_ordered_reset_state_ids
+
+
+def test_third_person_wovr_rollout_uses_separate_sampler_settings(wovr_recipe):
+    cfg = validate_cfg(wovr_recipe(config_name="cosmos3_wovr_edge_third_rollout"))
+    policy = cfg.rollout.model
+    dynamics = cfg.env.eval.model_cfg
+    assert cfg.runner.only_eval and cfg.env.eval.backend == "cosmos3"
+    assert (policy.num_inference_steps, policy.shift, policy.eval_flow_ode) == (
+        4,
+        1,
+        True,
+    )
+    assert (dynamics.num_inference_steps, dynamics.shift) == (30, 10)
+    assert dynamics.sft_weights_path == policy.sft_weights_path
+    assert cfg.env.eval.video_cfg.save_video and cfg.env.eval.video_cfg.fps == 20
 
 
 @pytest.mark.parametrize(

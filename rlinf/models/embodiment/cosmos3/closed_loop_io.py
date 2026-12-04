@@ -55,14 +55,16 @@ def load_lerobot_observation(
     frame_index: int,
     *,
     include_action: bool = False,
-) -> tuple[Image.Image, Image.Image, dict[str, Any]]:
-    """Read one two-camera observation and its instruction from LeRobot v2.
+    include_wrist: bool = True,
+) -> tuple[Image.Image, Image.Image | None, dict[str, Any]]:
+    """Read a LIBERO observation and its instruction from LeRobot v2.
 
     Args:
         dataset_root: Dataset directory containing ``meta`` and episode Parquet files.
         episode_index: Dataset episode identifier, not a suite-local reset identifier.
         frame_index: Value of the episode's ``frame_index`` column.
         include_action: Read the normalized Cosmos action that reached this frame.
+        include_wrist: Read and decode the wrist camera alongside the external view.
 
     Returns:
         External image, wrist image, and source metadata with optional action.
@@ -84,7 +86,9 @@ def load_lerobot_observation(
     episode_path = dataset_root / info["data_path"].format(
         episode_chunk=episode_index // chunk_size, episode_index=episode_index
     )
-    columns = ["image", "wrist_image", "task_index", "episode_index", "frame_index"]
+    columns = ["image", "task_index", "episode_index", "frame_index"]
+    if include_wrist:
+        columns.append("wrist_image")
     if include_action:
         columns.append("cosmos_action")
     table = pq.read_table(
@@ -129,15 +133,15 @@ def load_lerobot_observation(
         metadata["cosmos_action"] = row["cosmos_action"]
     return (
         _decode_image(row["image"], dataset_root),
-        _decode_image(row["wrist_image"], dataset_root),
+        _decode_image(row["wrist_image"], dataset_root) if include_wrist else None,
         metadata,
     )
 
 
 def prepare_canvas(
-    external: Image.Image, wrist: Image.Image, width: int, height: int
+    external: Image.Image, wrist: Image.Image | None, width: int, height: int
 ) -> tuple[Image.Image, dict[str, Any]]:
-    """Concatenate external/wrist views and resize/pad once like the policy adapter.
+    """Resize and pad the external view or a combined external/wrist view.
 
     Returns:
         RGB canvas and its source sizes, camera order, resize, and padding metadata.
@@ -147,14 +151,15 @@ def prepare_canvas(
 
     if width <= 0 or height <= 0:
         raise ValueError(f"Expected positive canvas dimensions, got {width}x{height}")
-    if external.size != wrist.size:
-        raise ValueError(
-            f"Expected matching camera sizes, got {external.size} and {wrist.size}"
-        )
-    canvas = np.concatenate(
-        [np.asarray(external.convert("RGB")), np.asarray(wrist.convert("RGB"))],
-        axis=1,
-    )
+    canvas = np.asarray(external.convert("RGB"))
+    camera_order = ["external"]
+    if wrist is not None:
+        if external.size != wrist.size:
+            raise ValueError(
+                f"Expected matching camera sizes, got {external.size} and {wrist.size}"
+            )
+        canvas = np.concatenate([canvas, np.asarray(wrist.convert("RGB"))], axis=1)
+        camera_order.append("wrist")
     source_h, source_w = canvas.shape[:2]
     scale = min(width / source_w, height / source_h, 1.0)
     resized_w = max(1, min(int(scale * source_w + 0.5), width))
@@ -171,7 +176,7 @@ def prepare_canvas(
         padding_mode = "edge" if pad_w >= resized_w or pad_h >= resized_h else "reflect"
         canvas = np.pad(canvas, ((0, pad_h), (0, pad_w), (0, 0)), mode=padding_mode)
     return Image.fromarray(canvas), {
-        "camera_order": ["external", "wrist"],
+        "camera_order": camera_order,
         "source_view_size": list(external.size),
         "source_canvas_size": [source_w, source_h],
         "resized_size": [resized_w, resized_h],
@@ -209,11 +214,15 @@ def prepare_libero_canvases(
     return np.stack(frames)
 
 
-def augment_prompt(task: str) -> str:
-    """Describe the same external-left/wrist-right canvas as the policy adapter."""
+def augment_prompt(task: str, *, camera_mode: str = "concat_view") -> str:
+    """Format the instruction for the checkpoint's camera layout."""
     prompt = task.strip()
     if not prompt:
         raise ValueError("Expected a nonempty task instruction")
+    if camera_mode == "image":
+        return prompt
+    if camera_mode != "concat_view":
+        raise ValueError(f"Unknown Cosmos3 camera_mode {camera_mode!r}")
     if not prompt.endswith("."):
         prompt += "."
     return (

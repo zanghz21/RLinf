@@ -252,4 +252,18 @@ def get_model(cfg: DictConfig, torch_dtype=None):
     )
 
 
-__all__ = ["Cosmos3Policy", "get_model"]
+def load_online_sft_weights(network: nn.Module, path: str | Path) -> None:
+    """Restore all online Cosmos3 network tensors from an RLinf SFT export."""
+    path = Path(path).expanduser().resolve(strict=True)
+    weights = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
+    prefix = "omni.net."
+    state = {
+        key.removeprefix(prefix): value
+        for key, value in weights.items()
+        if key.startswith(prefix)
+    }
+    network.load_state_dict(state, strict=True)
+    logger.info("Loaded %d online SFT network tensors from %s", len(state), path)
+
+
+__all__ = ["Cosmos3Policy", "get_model", "load_online_sft_weights"]

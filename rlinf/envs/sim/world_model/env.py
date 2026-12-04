@@ -761,6 +761,11 @@ class WorldModelEnv:
         if self.ignore_terminations:
             infos["episode"]["success_at_end"] = estimated_success.clone()
 
+        video_frames = None
+        if self.cfg.get("backend") == "cosmos3" and self.video_cfg.get("save_video"):
+            frames = self.current_obs[:, :, 0, -self.chunk :].permute(0, 2, 3, 4, 1)
+            video_frames = ((frames.float() + 1) * 127.5).clamp(0, 255).round().byte()
+
         if past_dones.any() and self.auto_reset:
             episode_info = infos["episode"]
             extracted_obs, infos = self._handle_auto_reset(
@@ -768,6 +773,8 @@ class WorldModelEnv:
             )
             # reset() returns a fresh infos; the step reported is still the one that ended.
             infos["episode"] = episode_info
+        if video_frames is not None:
+            infos["rollout_video_frames"] = video_frames
 
         chunk_terminations = raw_chunk_terminations
         if not self.terminate_at_first_success:
@@ -784,6 +791,11 @@ class WorldModelEnv:
             chunk_truncations,
             [infos],
         )
+
+    def close(self) -> None:
+        """Release the episode state owned by this environment."""
+        self.backend.close_session(range(self.num_envs))
+        self.current_obs = None
 
     def offload(self):
         """Move heavy models and runtime tensors to CPU."""

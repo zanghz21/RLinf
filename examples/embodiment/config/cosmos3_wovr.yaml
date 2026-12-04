@@ -60,6 +60,7 @@ actor:
       lora_alpha: 32
     model_path: ${oc.env:COSMOS3_PROJECT_DIR,..}/../models/cosmos3-edge-sft-3000/model_hf
     native_config_path: null
+    sft_weights_path: null
     precision: bf16
     is_lora: false
     action_horizon: 16  # Actions predicted per WAM sample.
@@ -68,6 +69,8 @@ actor:
     raw_action_dim: ${.action_dim}
     num_inference_steps: 4
     rollout_batch_size: 4
+    camera_mode: concat_view
+    eval_flow_ode: false
     image_size: [192, 320]
     fps: 20
     guidance_scale: 1.0
@@ -115,6 +118,9 @@ cosmos:
     # In independent mode, this checkpoint stays fixed throughout training.
     model_path: null
     native_config_path: null
+    sft_weights_path: null
+    num_inference_steps: null
+    shift: null
 
 env:
   group_name: EnvGroup

@@ -268,6 +268,54 @@ def test_libero_both_cameras_are_used_for_sampling_and_replay(native_sdk):
         policy.predict_action_batch(obs)
 
 
+def test_single_view_ode_eval_keeps_seeded_latents_and_training_logprobs(
+    native_sdk, image
+):
+    policy = Cosmos3WoVRPolicy(
+        TinyOmni(),
+        action_horizon=4,
+        num_action_chunks=2,
+        num_inference_steps=4,
+        rollout_batch_size=2,
+        camera_mode="image",
+        eval_flow_ode=True,
+        guidance_scale=1.0,
+        shift=1,
+    )
+    obs = observations(image, batch_size=3)
+    obs["wrist_images"] = torch.zeros_like(obs["main_images"])
+    torch.manual_seed(7)
+    full, result = policy.predict_action_batch(
+        obs, mode="eval", return_full_horizon=True
+    )
+    assert full.shape == (3, 4, 10)
+    assert result["prev_logprobs"] is None
+    assert policy.omni.batches[0]["prompt"] == obs["task_descriptions"][:2]
+    torch.testing.assert_close(
+        policy.omni.batches[0]["video"][0][0][:, 0],
+        obs["main_images"][0].permute(2, 0, 1),
+    )
+
+    policy.noise_std = 0.3
+    torch.manual_seed(7)
+    prefix, _ = policy.predict_action_batch(obs, mode="eval")
+    torch.testing.assert_close(prefix, full[:, :2])
+    next_sample, _ = policy.predict_action_batch(obs, mode="eval")
+    assert not torch.equal(next_sample, prefix)
+
+    torch.manual_seed(7)
+    exploratory, record = policy.predict_action_batch(obs, mode="train")
+    assert not torch.equal(exploratory, prefix)
+    replay = policy(forward_inputs=record["forward_inputs"])
+    torch.testing.assert_close(replay["logprobs"], record["prev_logprobs"])
+
+    obs["policy_seeds"] = torch.tensor([11, 12, 13])
+    seeded, _ = policy.predict_action_batch(obs, mode="eval")
+    torch.manual_seed(88)
+    repeated, _ = policy.predict_action_batch(obs, mode="eval")
+    torch.testing.assert_close(seeded, repeated)
+
+
 def test_execution_prefix_matches_full_plan_and_replays(prefix_policy, image):
     full_policy = Cosmos3WoVRPolicy(
         prefix_policy.omni,
@@ -751,6 +799,25 @@ def test_loader_preserves_weights_and_selects_trainable_heads(
     (tmp_path / "hf_quant_config.json").write_text("{}")
     with pytest.raises(ValueError, match="unquantized"):
         Cosmos3WoVRPolicy.from_pretrained({"model_path": str(tmp_path)})
+
+
+def test_native_loader_strictly_restores_online_sft_weights(native_loader, tmp_path):
+    weights = tmp_path / "full_weights.pt"
+    state = {
+        "omni.net.weight": torch.full((10, 10), 0.8),
+        "omni.net.bias": torch.full((10,), 0.2),
+        "omni.net_ema.weight": torch.zeros(10, 10),
+    }
+    torch.save(state, weights)
+    cfg = {"model_path": str(tmp_path), "sft_weights_path": str(weights)}
+    model = Cosmos3WoVRPolicy.from_pretrained(cfg, for_simulation=True)
+    torch.testing.assert_close(model.omni.net.weight, state["omni.net.weight"])
+    torch.testing.assert_close(model.omni.net.bias, state["omni.net.bias"])
+
+    del state["omni.net.bias"]
+    torch.save(state, weights)
+    with pytest.raises(RuntimeError, match="Missing key.*bias"):
+        Cosmos3WoVRPolicy.from_pretrained(cfg, for_simulation=True)
 
 
 @pytest.fixture

@@ -1,0 +1,37 @@
+defaults:
+  - cosmos3_wovr
+  - /env/libero_spatial@env.eval
+  - _self_
+
+runner:
+  logger:
+    experiment_name: cosmos3_wovr_edge_third
+
+actor:
+  model:
+    # The native export provides the model configuration and processor assets.
+    # Restore the single-view SFT snapshot before attaching native LoRA.
+    sft_weights_path: ${oc.env:COSMOS3_EDGE_THIRD_SFT_WEIGHTS,${oc.env:COSMOS3_PROJECT_DIR,..}/../cosmos-sft/runs/edge-20261130-181634-sMq08A/libero_sft_cosmos3_edge/checkpoints/global_step_3000/actor/model_state_dict/full_weights.pt}
+    camera_mode: image
+    image_size: [256, 256]
+    eval_flow_ode: true
+
+env:
+  train:
+    reward_model:
+      camera_view: canvas
+      view_size: null
+  eval:
+    total_num_envs: 20
+    rollout_epoch: 25
+    max_episode_steps: 480
+    max_steps_per_rollout_epoch: ${.max_episode_steps}
+    auto_reset: true
+    ignore_terminations: true
+    is_eval: true
+    use_ordered_reset_state_ids: true
+    skip_intermediate_renders: true
+    action_stats_path: ${oc.env:COSMOS3_EDGE_THIRD_ACTION_STATS,${oc.env:COSMOS3_PROJECT_DIR,..}/../cosmos-sft/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json}
+    action_normalization: quantile_rot
+    video_cfg:
+      save_video: false

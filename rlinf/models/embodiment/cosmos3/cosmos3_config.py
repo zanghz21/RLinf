@@ -74,7 +74,8 @@ def configure_native_rl_envs(cfg: DictConfig, policy: DictConfig) -> None:
     simulator = cfg.cosmos.simulator
     simulator_path = simulator.get("model_path")
     native_config = simulator.get("native_config_path")
-    if shared and (simulator_path or native_config):
+    simulator_sft_weights = simulator.get("sft_weights_path")
+    if shared and (simulator_path or native_config or simulator_sft_weights):
         raise ValueError("Shared weights use actor.model. Clear cosmos.simulator paths")
     if not shared and (
         not isinstance(simulator_path, str) or not simulator_path.strip()
@@ -86,8 +87,13 @@ def configure_native_rl_envs(cfg: DictConfig, policy: DictConfig) -> None:
             raise ValueError("Shared Cosmos weights require a full initial patch sync")
 
     model = OmegaConf.create(OmegaConf.to_container(policy, resolve=True))
+    for name in ("num_inference_steps", "shift"):
+        if simulator.get(name) is not None:
+            model[name] = simulator[name]
     if not shared:
         model.model_path = simulator_path
+        if "sft_weights_path" in model or simulator_sft_weights:
+            model.sft_weights_path = simulator_sft_weights
         if native_lora:
             model.wovr.lora_enabled = False
         # A separate export can supply its own config.json next to the weights.

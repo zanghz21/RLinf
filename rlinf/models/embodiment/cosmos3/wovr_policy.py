@@ -186,6 +186,8 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         shift: float = 5.0,
         domain_name: str = "libero",
         action_view_point: str = "ego_view",
+        camera_mode: str = "concat_view",
+        eval_flow_ode: bool = False,
         image_size: tuple[int, int] = (192, 320),
         max_prompt_bytes: int = 4096,
         for_simulation: bool = False,
@@ -216,6 +218,10 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
             raise ValueError("guidance_scale must be finite and nonnegative")
         if domain_name != "libero" or raw_action_dim != 10:
             raise ValueError("Cosmos WoVR requires native LIBERO 10D actions")
+        if camera_mode not in ("image", "concat_view"):
+            raise ValueError(f"Unknown Cosmos3 camera_mode {camera_mode!r}")
+        if type(eval_flow_ode) is not bool:
+            raise ValueError("eval_flow_ode must be a boolean")
         if int(omni.config.max_action_dim) < raw_action_dim:
             raise ValueError("Checkpoint action width is smaller than raw_action_dim")
         if not omni.config.action_gen:
@@ -273,6 +279,8 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         self.shift = float(shift)
         self.domain_name = domain_name
         self.action_view_point = action_view_point
+        self.camera_mode = camera_mode
+        self.eval_flow_ode = eval_flow_ode
         self.image_size = tuple(image_size)
         if len(self.image_size) != 2 or any(
             type(dim) is not int or dim <= 0 for dim in self.image_size
@@ -332,6 +340,8 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         ``model_path`` is a local native/HF or diffusers checkpoint directory.
         It must include Cosmos's native ``config.json``; ``native_config_path``
         can point at that file separately for diffusers-only weight exports.
+        ``sft_weights_path`` can supply RLinf's online SFT network tensors from
+        ``full_weights.pt`` before any trainable LoRA layers are attached.
         ``train_dit_backbone`` enables the diffusion expert by default.
         The action projections, modality embedding and time embedding have independent
         train flags. Explicit flags take precedence over ``keys_to_select``.
@@ -385,9 +395,14 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
                 compile_config=CompileConfig(enabled=False, use_cuda_graphs=False),
             )
         omni = loaded.model
-        from rlinf.models.embodiment.cosmos3 import _promote_scalar_params_to_1d
+        from rlinf.models.embodiment.cosmos3 import (
+            _promote_scalar_params_to_1d,
+            load_online_sft_weights,
+        )
 
         _promote_scalar_params_to_1d(omni)
+        if sft_path := model_cfg.get("sft_weights_path"):
+            load_online_sft_weights(omni.net, sft_path)
         omni.requires_grad_(False)
         wovr_cfg = model_cfg.get("wovr", {})
         if wovr_cfg.get("lora_enabled", False):
@@ -420,6 +435,8 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
                 "shift",
                 "domain_name",
                 "action_view_point",
+                "camera_mode",
+                "eval_flow_ode",
                 "image_size",
                 "max_prompt_bytes",
             )
@@ -628,6 +645,22 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         return unconditional + self.guidance_scale * (conditional - unconditional)
 
     @torch.no_grad()
+    def sample_flow_ode(
+        self, images: np.ndarray, prompts: list[str], seeds: list[int]
+    ) -> torch.Tensor:
+        """Integrate the WAM velocity from seeded latents with the WoVR time grid."""
+        prepared = self._prepare(images, prompts, seeds)
+        state = torch.stack(prepared[4])
+        schedule = self._schedule().tolist()
+        for sigma, next_sigma in zip(schedule[:-1], schedule[1:], strict=True):
+            state = state - (sigma - next_sigma) * self._velocity(
+                prepared, state, sigma
+            )
+        if not torch.isfinite(state).all():
+            raise FloatingPointError("Cosmos WAM generated nonfinite video or actions")
+        return self._action_view(state).cpu().contiguous()
+
+    @torch.no_grad()
     def _sample_transitions(
         self,
         images: np.ndarray,
@@ -822,13 +855,50 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
             )
         # WorldModelEnv already supplies a composed canvas. LiberoEnv supplies
         # separate cameras; save their composed pixels for exact actor replay.
-        if env_obs.get("wrist_images") is not None:
+        if (
+            self.camera_mode == "concat_view"
+            and env_obs.get("wrist_images") is not None
+        ):
             wrist = torch.as_tensor(env_obs["wrist_images"]).detach().cpu()
             height, width = self.image_size
             images = torch.from_numpy(
                 prepare_libero_canvases(images.numpy(), wrist.numpy(), width, height)
             )
-        prompts = [augment_prompt(task) for task in tasks]
+        prompts = [augment_prompt(task, camera_mode=self.camera_mode) for task in tasks]
+        seeds = (
+            env_obs.get("policy_seeds")
+            if mode == "eval" and self.eval_flow_ode
+            else None
+        )
+        if seeds is None:
+            seeds = torch.randint(0, 2**31 - 1, (batch_size,), dtype=torch.long)
+        elif (
+            not isinstance(seeds, torch.Tensor)
+            or seeds.shape != (batch_size,)
+            or seeds.dtype != torch.int64
+            or ((seeds < 0) | (seeds >= 2**31)).any()
+        ):
+            raise ValueError(
+                "Expected one nonnegative 31-bit policy seed per environment"
+            )
+        self.eval()
+        if mode == "eval" and self.eval_flow_ode:
+            batches = []
+            for start in range(0, batch_size, self.rollout_batch_size):
+                rows = slice(start, start + self.rollout_batch_size)
+                batches.append(
+                    self.sample_flow_ode(
+                        images[rows].numpy(), prompts[rows], seeds[rows].tolist()
+                    )
+                )
+            actions = torch.cat(batches)
+            if not return_full_horizon:
+                actions = actions[:, : self.num_action_chunks].contiguous()
+            return actions, {
+                "prev_logprobs": None,
+                "prev_values": None,
+                "forward_inputs": {},
+            }
         encoded = [prompt.encode("utf-8") for prompt in prompts]
         if any(len(value) > self.max_prompt_bytes for value in encoded):
             raise ValueError(
@@ -844,12 +914,10 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
             prompt_bytes[row, : len(value)] = torch.tensor(
                 list(value), dtype=torch.uint8
             )
-        seeds = torch.randint(0, 2**31 - 1, (batch_size,), dtype=torch.long)
         indices = torch.randint(
             self.num_inference_steps, (batch_size,), dtype=torch.long
         )
         batches = []
-        self.eval()
         for start in range(0, batch_size, self.rollout_batch_size):
             rows = slice(start, start + self.rollout_batch_size)
             batches.append(

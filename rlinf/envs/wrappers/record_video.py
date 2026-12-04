@@ -410,6 +410,14 @@ class RecordVideo(gym.Wrapper):
                         final_obs = last_info["final_obs"]
                     elif last_info.get("final_observation") is not None:
                         final_obs = last_info["final_observation"]
+                    video_frames = last_info.pop("rollout_video_frames", None)
+                    if video_frames is not None:
+                        self.add_new_frames(
+                            video_frames, last_info, rewards, terminations
+                        )
+                        if final_obs is not None:
+                            self.add_new_frames(obs_list[-1], None)
+                        return
 
             if (
                 final_obs is not None
