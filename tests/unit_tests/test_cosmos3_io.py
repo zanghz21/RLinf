@@ -102,6 +102,43 @@ def test_load_observation_rejects_missing_frame(lerobot_dataset):
         load_lerobot_observation(lerobot_dataset, 1261, 0)
 
 
+def test_batch_sft_eval_discovers_checkpoints_and_counts_each_task(tmp_path):
+    from toolkits.cosmos3.evaluate_sft_checkpoints import (
+        WEIGHTS,
+        checkpoint_paths,
+        summarize,
+    )
+
+    for step in (10, 2):
+        weights = tmp_path / "checkpoints" / f"global_step_{step}" / WEIGHTS
+        weights.parent.mkdir(parents=True)
+        weights.touch()
+    assert [path.name for path in checkpoint_paths([tmp_path / "checkpoints"])] == [
+        "global_step_2",
+        "global_step_10",
+    ]
+    for task in (0, 1):
+        video = f"videos/task-{task:02d}/trial-000.mp4"
+        output = tmp_path / video
+        output.parent.mkdir(parents=True)
+        output.write_bytes(b"video placeholder")
+        row = {
+            "task": task,
+            "trial": 0,
+            "instruction": f"task {task}",
+            "success": task == 1,
+            "success_step": 5 if task == 1 else None,
+            "video": video,
+        }
+        (tmp_path / f"rank-{task}.jsonl").write_text(json.dumps(row) + "\n")
+    report = summarize(tmp_path, 2, [0, 1], 1, 16)
+    assert report["success_rate"] == 0.5
+    assert [task["success_rate"] for task in report["tasks"]] == [0.0, 1.0]
+    (tmp_path / "videos/task-01/trial-000.mp4").unlink()
+    with pytest.raises(ValueError, match="Missing rollout video"):
+        summarize(tmp_path, 2, [0, 1], 1, 16)
+
+
 def test_pace_lerobot_roundtrip_preserves_actions_and_ground_truth_frames(tmp_path):
     from omegaconf import OmegaConf
 

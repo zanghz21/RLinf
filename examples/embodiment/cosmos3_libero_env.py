@@ -67,6 +67,9 @@ class LiberoComparisonEnv:
         self.num_envs = len(cases)
         self._horizon = int(g.num_frames) - 1
         self._image_shape = (int(g.height), int(g.width), 3)
+        self._camera_mode = c.get("camera_mode", "concat_view")
+        if self._camera_mode not in ("image", "concat_view"):
+            raise ValueError(f"Unknown comparison camera mode {self._camera_mode!r}")
         self._seed = int(c.reset_seed)
         self._worker_info = worker_info
         self._env_cls = LiberoEnv
@@ -112,13 +115,20 @@ class LiberoComparisonEnv:
             raise RuntimeError("LIBERO comparison environment is closed")
 
     def _canvases(self, observation: dict) -> np.ndarray:
-        images = prepare_libero_canvases(
-            observation["main_images"],
-            observation["wrist_images"],
-            self._image_shape[1],
-            self._image_shape[0],
+        images = (
+            np.asarray(observation["main_images"])
+            if self._camera_mode == "image"
+            else prepare_libero_canvases(
+                observation["main_images"],
+                observation["wrist_images"],
+                self._image_shape[1],
+                self._image_shape[0],
+            )
         )
-        if images.shape != (self.num_envs, *self._image_shape):
+        if (
+            images.shape != (self.num_envs, *self._image_shape)
+            or images.dtype != np.uint8
+        ):
             raise ValueError("Expected one uint8 camera canvas per LIBERO environment")
         return images
 

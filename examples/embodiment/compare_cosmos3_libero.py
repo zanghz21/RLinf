@@ -326,6 +326,8 @@ def save_comparison(
     replay_a: Trajectory,
     replay_b: Trajectory,
     worker: dict | None = None,
+    *,
+    timing_scope: str | None = None,
 ) -> dict:
     """Save one case after checking its initial frames and replay actions."""
     c, generation = cfg.comparison, cfg.env.eval.generation
@@ -379,7 +381,9 @@ def save_comparison(
         "task_id": physical.task_id,
         "reset_id": physical.reset_id,
         "instruction": physical.instruction,
-        "prompt": augment_prompt(physical.instruction),
+        "prompt": augment_prompt(
+            physical.instruction, camera_mode=c.get("camera_mode", "concat_view")
+        ),
         "bddl": str(physical.bddl),
         "initial_image_sha256": hashlib.sha256(initial.tobytes()).hexdigest(),
         "action_stats_sha256": hashlib.sha256(
@@ -392,7 +396,8 @@ def save_comparison(
         ),
         "videos": [item[0] for item in pairs],
         "trajectories": metrics,
-        "timing_scope": "Policy request latency and Cosmos HTTP latency; LIBERO reports shared vector-chunk latency. concurrent_batch_s measures the simulator batch wall time. Shared policy and vector timings repeat across rows and must be counted once per batch. Excludes startup, reset and video writing.",
+        "timing_scope": timing_scope
+        or "Policy request latency and Cosmos HTTP latency; LIBERO reports shared vector-chunk latency. concurrent_batch_s measures the simulator batch wall time. Shared policy and vector timings repeat across rows and must be counted once per batch. Excludes startup, reset and video writing.",
         "comparison_scope": "Fixed-length visual comparison; success is recorded only in LIBERO. Controller clipping and gripper binarization make physical actions a lossy projection of native10.",
     }
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")

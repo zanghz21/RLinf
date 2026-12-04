@@ -81,6 +81,21 @@ The recipe initializes the actor, rollout, and shared simulator from the online 
 
 Set `runner.val_check_interval` to a positive number of updates to enable periodic evaluation in LIBERO physics. The evaluation uses Euler Flow ODE with four steps and shift 1. Training retains per-step action exploration for GRPO. Set `COSMOS3_EDGE_THIRD_ACTION_STATS` to override the checkpoint's LIBERO action statistics.
 
+### Batch SFT checkpoint evaluation
+
+From the baidu-h800 RLinf checkout, pass checkpoint directories or a parent containing `global_step_*` directories:
+
+```bash
+python="$PWD/../.baidu-h800-grpo/runtime/venv/bin/python"
+"$python" -m toolkits.cosmos3.evaluate_sft_checkpoints \
+  /path/to/checkpoints/global_step_2000 /path/to/checkpoints/global_step_3000 \
+  --gpus 0 1 2 3 4 5 6 7 --output ../runs/spatial-sft-eval
+```
+
+The script reads each SFT run's `tensorboard/config.yaml` for the camera mode and action statistics. It evaluates single-view Cosmos3 Edge online weights in LIBERO Spatial with Euler Flow ODE, four denoising steps, and shift 1. By default, each checkpoint uses 50 official reset states per task and a 480-step limit. `--tasks`, `--trials-per-task`, and `--horizon` can select a smaller run. `--batch-size` sets the number of LIBERO environments per GPU. Supply `--training-config` when the checkpoints have been copied away from their original run structure.
+
+Each checkpoint has `results.json` and one MP4 per episode under `videos/task-NN/`. Videos contain the initial observation and all following frames up to success or the horizon. `summary.csv` accumulates overall and per-task rates after each checkpoint finishes. If a checkpoint fails, the script preserves its shard logs, evaluates the remaining checkpoints, and returns a nonzero exit code.
+
 ### PACE on LIBERO Spatial
 
 The PACE collector runs the single-view policy in LIBERO physics. Each LeRobot episode has one row per observation and stores the normalized native action and the seven controller values passed to LIBERO. The last observation has `action_valid=false`. The manifest records the policy checkpoint, reset, and action statistics. The SFT stage reads these episodes with a reference frame and four history frames and supervises the next video chunk with `forward_dynamics`.
