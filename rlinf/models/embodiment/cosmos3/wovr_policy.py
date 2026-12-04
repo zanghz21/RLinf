@@ -444,6 +444,36 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         }
         return cls(omni, for_simulation=for_simulation, **options)
 
+    def prepare_sft_batch(self, samples: list[dict]) -> dict[str, Any]:
+        """Pack PACE forward-dynamics or LIBERO WAM samples for native SFT."""
+        batches = []
+        for sample in samples:
+            if sample.get("mode") == "wam":
+                video = sample["video"].detach().cpu().permute(1, 2, 3, 0).numpy()
+                batch = self._build_batch(
+                    video[:1],
+                    sample["ai_caption"],
+                    sample["action"],
+                    future_frames=video[1:],
+                    mode="wam",
+                    fps=int(sample["conditioning_fps"]),
+                    viewpoint=sample["viewpoint"],
+                )
+            else:
+                history = sample["history_actions"]
+                batch = self._build_batch(
+                    sample["context"],
+                    sample["task"],
+                    sample["actions"],
+                    history_actions=history if len(history) else None,
+                    future_frames=sample["future"],
+                )
+            with torch.no_grad():
+                tokens = self.omni.tokenize_text(batch[self.omni.input_caption_key][0])
+            batch["text_token_ids"] = [[tokens[0]]]
+            batches.append(batch)
+        return batches[0] if len(batches) == 1 else cat_list_of_dict_tensor(batches)
+
     def _build_batch(
         self,
         image: np.ndarray,
@@ -451,6 +481,10 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
         actions: torch.Tensor | None = None,
         *,
         history_actions: torch.Tensor | None = None,
+        future_frames: np.ndarray | None = None,
+        mode: str | None = None,
+        fps: int | None = None,
+        viewpoint: str | None = None,
     ) -> dict[str, Any]:
         from cosmos_framework.data.generator.action.utils.action_processing import (
             ActionProcessingRecord,
@@ -483,7 +517,8 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
             )
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("Expected a nonempty task prompt")
-        dynamics = actions is not None
+        mode = mode or ("forward_dynamics" if actions is not None else "wam")
+        dynamics = mode == "forward_dynamics"
         if history_actions is None:
             if context_length != 1:
                 raise ValueError("Multi-frame Cosmos context requires history actions")
@@ -497,12 +532,22 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
                 raise ValueError(
                     "Expected one native Cosmos action per context transition"
                 )
-        mode = "forward_dynamics" if dynamics else "wam"
         frames = self.action_horizon + context_length
         prefix = torch.from_numpy(context.copy()).permute(3, 0, 1, 2)
-        video = torch.cat(
-            (prefix, prefix[:, -1:].expand(-1, self.action_horizon, -1, -1)), dim=1
-        )
+        if future_frames is None:
+            target = prefix[:, -1:].expand(-1, self.action_horizon, -1, -1)
+        else:
+            expected = (self.action_horizon, height, width, 3)
+            if (
+                actions is None
+                or future_frames.shape != expected
+                or future_frames.dtype != np.uint8
+            ):
+                raise ValueError(
+                    f"Expected RGB targets of shape {expected} and aligned actions"
+                )
+            target = torch.from_numpy(future_frames.copy()).permute(3, 0, 1, 2)
+        video = torch.cat((prefix, target), dim=1)
         if actions is None:
             actions = torch.zeros(self.action_horizon, self.raw_action_dim)
         actions = torch.as_tensor(actions).detach().float().cpu()
@@ -516,15 +561,16 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
             raise ValueError("Actions must be finite")
         padded_actions = pad_action_to_max_dim(actions, self.omni.config.max_action_dim)
         size = torch.tensor([height, width, height, width], dtype=torch.long)
+        conditioning_fps = torch.tensor(self.fps if fps is None else fps)
         formatter = ActionPromptJsonFormatter()
         caption = formatter(
             {
-                "viewpoint": self.action_view_point,
+                "viewpoint": viewpoint or self.action_view_point,
                 "ai_caption": prompt,
                 "video": video,
                 "video_num_frames": frames,
                 "action": padded_actions,
-                "conditioning_fps": torch.tensor(self.fps),
+                "conditioning_fps": conditioning_fps,
                 "image_size": size,
             }
         )[formatter.caption_key]
@@ -545,8 +591,10 @@ class Cosmos3WoVRPolicy(nn.Module, BasePolicy):
             **make_batched_action_processing_fields(record, 1),
             "mode": [mode],
             "prompt": [prompt],
-            "conditioning_fps": [torch.tensor(self.fps)],
-            "conditioning_fps_action": [torch.tensor(self.action_fps)],
+            "conditioning_fps": [conditioning_fps],
+            "conditioning_fps_action": [
+                torch.tensor(self.action_fps if fps is None else float(fps))
+            ],
             "image_size": size.unsqueeze(0).to(self.device),
             "domain_id": [torch.tensor(get_domain_id(self.domain_name))],
             "sequence_plan": [plan],

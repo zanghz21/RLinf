@@ -165,6 +165,24 @@ def test_third_person_wovr_rollout_uses_separate_sampler_settings(wovr_recipe):
     assert cfg.env.eval.video_cfg.save_video and cfg.env.eval.video_cfg.fps == 20
 
 
+def test_pace_recipe_assigns_exact_base_dataset_budget(wovr_recipe, tmp_path):
+    from collections import Counter
+
+    from toolkits.cosmos3.pace_worker import pace_trials, prepare_pace_evaluation
+
+    cfg = wovr_recipe(
+        f"runner.logger.log_path={tmp_path.as_posix()}",
+        config_name="cosmos3_wovr_edge_third_pace",
+    )
+    prepare_pace_evaluation(cfg)
+    plan = pace_trials(cfg.env.eval.pace)
+    assert cfg.env.eval.total_num_envs == 384
+    assert cfg.rollout.model.rollout_batch_size == 48
+    assert cfg.env.eval.rollout_epoch == 4
+    assert len(plan) == len(set(plan)) == 1500
+    assert Counter(task for task, _, _ in plan) == dict.fromkeys(range(10), 150)
+
+
 @pytest.mark.parametrize(
     ("override", "message"),
     [

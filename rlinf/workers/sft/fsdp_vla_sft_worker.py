@@ -19,6 +19,7 @@ from omegaconf import DictConfig
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from rlinf.config import SupportedModel
+from rlinf.data.datasets.cosmos3.dataloader import PaceWamLoader
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.utils.utils import get_rng_state, seed_everything, set_rng_state
 from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
@@ -33,6 +34,24 @@ class FSDPVlaSftWorker(FSDPSftWorker):
         # seed them per rank so runs follow actor.seed.
         seed_everything(self.cfg.actor.seed + self._rank)
         super().init_worker()
+
+    def model_provider_func(self):
+        if (
+            self.cfg.actor.model.model_type == SupportedModel.COSMOS3.value
+            and self.cfg.data.get("data_type") == "pace"
+        ):
+            from rlinf.models.embodiment.cosmos3 import build_pace_sft_model
+
+            return build_pace_sft_model(
+                self.cfg.actor.model,
+                train_wam=self.cfg.data.pace.get("update_probability", 1.0) < 1,
+            )
+        return super().model_provider_func()
+
+    def set_global_step(self, global_step):
+        super().set_global_step(global_step)
+        if isinstance(self.data_loader, PaceWamLoader):
+            self.data_loader.set_step(global_step)
 
     def build_dataloader(self, data_paths: Any, eval_dataset: bool = False):
         model_type = SupportedModel(self.cfg.actor.model.model_type)
@@ -65,7 +84,13 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                 build_cosmos3_sft_dataloader,
             )
 
-            return build_cosmos3_sft_dataloader(self.cfg, data_paths, eval_dataset)
+            return build_cosmos3_sft_dataloader(
+                self.cfg,
+                data_paths,
+                eval_dataset,
+                world_size=self._world_size,
+                rank=self._rank,
+            )
         elif model_type == SupportedModel.EVO1:
             from rlinf.models.embodiment.evo1.sft_builder import (
                 build_evo1_sft_dataloader,
@@ -99,6 +124,8 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             loss = output["loss"]
 
         step_metrics = {"loss": loss.detach().item()}
+        if isinstance(self.data_loader, PaceWamLoader):
+            step_metrics["pace_update"] = float(self.data_loader.mode == "pace")
         if isinstance(output, dict):
             for key, value in output.items():
                 if key == "loss":
@@ -113,7 +140,7 @@ class FSDPVlaSftWorker(FSDPSftWorker):
     def save_checkpoint(self, save_path: str, step: int = 0) -> None:
         super().save_checkpoint(save_path, step)
 
-        if isinstance(self.data_loader, StatefulDataLoader):
+        if isinstance(self.data_loader, (StatefulDataLoader, PaceWamLoader)):
             state = self.data_loader.state_dict()
 
             all_states = [None] * self._world_size
@@ -135,13 +162,15 @@ class FSDPVlaSftWorker(FSDPSftWorker):
     def load_checkpoint(self, load_path: str) -> None:
         super().load_checkpoint(load_path)
 
-        if isinstance(self.data_loader, StatefulDataLoader):
+        if isinstance(self.data_loader, (StatefulDataLoader, PaceWamLoader)):
             all_states = torch.load(
                 os.path.join(load_path, "data.pt"), weights_only=False
             )
             state = all_states[self._rank]
             self.data_loader.load_state_dict(state)
             self.data_iter = iter(self.data_loader)
+            if isinstance(self.data_loader, StatefulDataLoader):
+                self._data_epoch = getattr(self.data_loader.sampler, "epoch", 0)
 
             rng_path = os.path.join(load_path, "rng.pt")
             if os.path.exists(rng_path):

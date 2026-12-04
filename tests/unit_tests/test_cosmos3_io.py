@@ -102,6 +102,212 @@ def test_load_observation_rejects_missing_frame(lerobot_dataset):
         load_lerobot_observation(lerobot_dataset, 1261, 0)
 
 
+def test_pace_lerobot_roundtrip_preserves_actions_and_ground_truth_frames(tmp_path):
+    from omegaconf import OmegaConf
+
+    pytest.importorskip("lerobot.datasets.lerobot_dataset")
+    pq = pytest.importorskip("pyarrow.parquet")
+    from rlinf.data.datasets.cosmos3 import build_cosmos3_sft_dataloader
+    from toolkits.cosmos3.pace_dataset import (
+        ACTION_REPRESENTATION,
+        PaceWindows,
+        action_stats_digest,
+        create_dataset,
+        save_episode,
+    )
+
+    stats = tmp_path / "stats.json"
+    stats.write_text("{}")
+    digest = action_stats_digest(stats)
+    root = tmp_path / "lerobot/shard-000"
+    dataset = create_dataset(root, 20, (16, 16))
+    frames = np.stack([np.full((16, 16, 3), t, dtype=np.uint8) for t in range(9)])
+    actions = np.arange(80, dtype=np.float32).reshape(8, 10)
+    controls = np.arange(56, dtype=np.float32).reshape(8, 7)
+    save_episode(dataset, "move the bowl", frames, actions, controls)
+    parquet = dataset.meta.get_data_file_path(0)
+    (root / "pace.json").write_text(
+        json.dumps(
+            {
+                "source": "libero_physics",
+                "action_representation": ACTION_REPRESENTATION,
+                "action_stats_sha256": digest,
+                "episodes": [
+                    {"parquet": str(parquet), "task": "move the bowl", "steps": 8}
+                ],
+            }
+        )
+    )
+    table = pq.read_table(root / parquet, columns=["control", "action_valid"])
+    np.testing.assert_array_equal(table["control"].to_pylist()[:8], controls)
+    assert table["action_valid"].to_pylist() == [True] * 8 + [False]
+    windows = PaceWindows([root], 4, 4, (16, 16), 20, 1, digest)
+    assert len(windows) == 5
+    np.testing.assert_array_equal(windows[0]["context"][:, 0, 0, 0], [0] * 5)
+    sample = windows[4]
+    np.testing.assert_array_equal(sample["context"], frames[:5])
+    np.testing.assert_array_equal(sample["future"], frames[5:])
+    np.testing.assert_array_equal(sample["history_actions"].numpy(), actions[:4])
+    np.testing.assert_array_equal(sample["actions"].numpy(), actions[4:])
+    with pytest.raises(ValueError, match="Incompatible PACE"):
+        PaceWindows([root], 4, 4, (16, 16), 20, 1, "other-stats")
+
+    (root.parent / "collection.json").write_text(
+        json.dumps({"episodes": 1, "shards": [str(root)]})
+    )
+    cfg = OmegaConf.create(
+        {
+            "data": {
+                "data_type": "pace",
+                "pace": {"history": 4, "stride": 1, "action_stats_path": str(stats)},
+            },
+            "actor": {
+                "seed": 1140,
+                "micro_batch_size": 1,
+                "model": {"action_horizon": 4, "image_size": [16, 16], "fps": 20},
+            },
+        }
+    )
+    rank_samples = []
+    for rank in range(2):
+        loader, metadata = build_cosmos3_sft_dataloader(
+            cfg, str(root.parent), world_size=2, rank=rank
+        )
+        assert metadata["num_samples"] == 5
+        loader.sampler.set_epoch(2)
+        iterator = iter(loader)
+        first = next(iterator)[0]["actions"][0, 0].item()
+        state = loader.state_dict()
+        second = next(iterator)[0]["actions"][0, 0].item()
+        resumed, _ = build_cosmos3_sft_dataloader(
+            cfg, [str(root)], world_size=2, rank=rank
+        )
+        resumed.load_state_dict(state)
+        assert next(iter(resumed))[0]["actions"][0, 0].item() == second
+        assert resumed.sampler.epoch == 2
+        rank_samples.append({first, second})
+    assert len(rank_samples[0] | rank_samples[1]) == 4
+
+
+def test_pace_wam_uses_one_objective_per_step_and_restores_each_stream():
+    from torchdata.stateful_dataloader import StatefulDataLoader
+
+    from rlinf.data.datasets.cosmos3.dataloader import PaceWamLoader
+
+    def loader(rank):
+        streams = {
+            mode: StatefulDataLoader([f"{mode}-{rank}-{i}" for i in range(12)])
+            for mode in ("pace", "wam")
+        }
+        return PaceWamLoader(streams, probability=0.5, seed=1140)
+
+    first, second = loader(0), loader(1)
+    modes = set()
+    for step in range(5):
+        for stream in (first, second):
+            stream.set_step(step)
+        assert first.mode == second.mode
+        modes.add(first.mode)
+        for _ in range(2):
+            assert next(first)[0].startswith(f"{first.mode}-0-")
+            assert next(second)[0].startswith(f"{first.mode}-1-")
+    assert modes == {"pace", "wam"}
+
+    restored = loader(0)
+    restored.load_state_dict(first.state_dict())
+    for step in (0, 1):
+        first.set_step(step)
+        restored.set_step(step)
+        assert next(restored) == next(first)
+
+
+def test_pace_worker_records_terminal_frame_and_excludes_padding(tmp_path):
+    import torch
+    from omegaconf import OmegaConf
+
+    from rlinf.data.schema.embodied_types import EnvOutput
+    from toolkits.cosmos3.pace_worker import PaceStage, verify_pace_evaluation
+
+    pytest.importorskip("lerobot.datasets.lerobot_dataset")
+    pq = pytest.importorskip("pyarrow.parquet")
+    stats = tmp_path / "stats.json"
+    stats.write_text("{}")
+    cfg = OmegaConf.create(
+        {
+            "actor": {"seed": 1140},
+            "runner": {},
+            "rollout": {
+                "model": {
+                    "num_inference_steps": 4,
+                    "shift": 1,
+                    "guidance_scale": 1,
+                    "fps": 20,
+                    "image_size": [16, 16],
+                    "sft_weights_path": "actor.pt",
+                }
+            },
+            "env": {
+                "eval": {
+                    "action_stats_path": str(stats),
+                    "total_num_envs": 2,
+                    "rollout_epoch": 1,
+                    "pace": {
+                        "output_dir": str(tmp_path / "data"),
+                        "tasks": [0],
+                        "seeds": [1],
+                        "trials_per_task": 1,
+                    },
+                }
+            },
+        }
+    )
+
+    class Physics:
+        trial_id_bins = [50]
+        task_ids = [0, 0]
+        trial_ids = [0, 0]
+
+        @staticmethod
+        def frames(value):
+            return {
+                "main_images": torch.full((2, 16, 16, 3), value, dtype=torch.uint8),
+                "task_descriptions": ["move the bowl"] * 2,
+            }
+
+        def reset(self, *, reset_state_ids, seed):
+            assert reset_state_ids.tolist() == [0, 0]
+            assert seed == [1, 1]
+            return self.frames(5), {}
+
+        def chunk_step(self, actions):
+            done = torch.ones(2, 2, dtype=torch.bool)
+            return (
+                [self.frames(42), self.frames(255)],
+                torch.zeros(2, 2),
+                done,
+                ~done,
+                [{}, {}],
+            )
+
+    stage = PaceStage(cfg, Physics(), [(0, 1, 0)], 0, 2)
+    obs, _ = stage.reset(0)
+    initial = EnvOutput(obs=obs).to_dict()["obs"]["policy_seeds"].clone()
+    raw = np.arange(40, dtype=np.float32).reshape(2, 2, 10)
+    actions = np.arange(28, dtype=np.float32).reshape(2, 2, 7)
+    obs_list, _, done, _, _ = stage.step_chunk(raw, actions)
+    assert done.any(dim=1).tolist() == [True, False]
+    assert not torch.equal(obs_list[-1]["policy_seeds"], initial)
+    stage.finish()
+    summary = json.loads(verify_pace_evaluation(cfg).read_text())
+    assert summary["episodes_per_task"] == {"0": 1}
+    rows = pq.read_table(stage.root / stage.episodes[0]["parquet"]).to_pylist()
+    assert [row["action_valid"] for row in rows] == [True, False]
+    assert rows[0]["action"] == raw[0, 0].tolist()
+    assert rows[0]["control"] == actions[0, 0].tolist()
+    with Image.open(io.BytesIO(rows[1]["observation.images.image"]["bytes"])) as frame:
+        assert frame.getpixel((0, 0)) == (42, 42, 42)
+
+
 def test_wovr_keyframe_uses_closed_loop_pixels_and_raw_task(lerobot_dataset):
     import torch
     from omegaconf import OmegaConf

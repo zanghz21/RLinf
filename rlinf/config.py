@@ -1462,6 +1462,15 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
     )
 
     with open_dict(cfg):
+        if cfg.data.get("data_type") == "pace":
+            pace = cfg.data.pace
+            p = pace.get("update_probability", 1.0)
+            if type(p) not in (int, float) or not 0 <= p <= 1:
+                raise ValueError("data.pace.update_probability must be in [0, 1]")
+            if p < 1 and not pace.get("wam_data_paths"):
+                raise ValueError("PACE WAM updates require data.pace.wam_data_paths")
+            if p == 0 and cfg.data.get("train_data_paths") is None:
+                cfg.data.train_data_paths = pace.wam_data_paths
         if cfg.data.get("train_data_paths", None) is None:
             # if train_data_paths is None, the code will just eval the model
             assert cfg.data.get("val_data_paths", None) is not None, (

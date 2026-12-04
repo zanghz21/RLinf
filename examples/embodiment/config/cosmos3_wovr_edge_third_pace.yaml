@@ -1,0 +1,36 @@
+defaults:
+  - cosmos3_wovr_edge_third
+  - _self_
+
+cluster:
+  component_placement:
+    rollout: all
+    env: all
+
+runner:
+  task_type: embodied_eval
+  only_eval: true
+  logger:
+    experiment_name: cosmos3_wovr_edge_third_pace
+
+actor:
+  model:
+    wovr:
+      lora_enabled: false
+    rollout_batch_size: 48
+
+rollout:
+  model: ${actor.model}
+
+env:
+  eval:
+    total_num_envs: 384
+    max_episode_steps: 240
+    auto_reset: false
+    ignore_terminations: false
+    skip_intermediate_renders: false
+    pace:
+      output_dir: ${runner.logger.log_path}/lerobot
+      tasks: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+      seeds: [0, 1, 2]
+      trials_per_task: 50

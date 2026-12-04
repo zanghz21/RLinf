@@ -1,0 +1,49 @@
+defaults:
+  - libero_sft_cosmos3
+  - _self_
+
+runner:
+  logger:
+    experiment_name: libero_spatial_sft_cosmos3_pace
+  max_steps: 1000
+
+data:
+  train_data_paths: ???
+  data_type: pace
+  num_workers: 0
+  pace:
+    update_probability: 1.0
+    wam_data_paths: ${oc.env:COSMOS3_PACE_WAM_DATA,${oc.env:COSMOS3_PROJECT_DIR,..}/../datasets/LIBERO_LeRobot_v3/libero_spatial}
+    history: 4
+    stride: 4
+    action_stats_path: ${oc.env:COSMOS3_EDGE_THIRD_ACTION_STATS,${oc.env:COSMOS3_PROJECT_DIR,..}/../cosmos-sft/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json}
+
+actor:
+  micro_batch_size: 1
+  global_batch_size: 8
+  seed: 1140
+  model:
+    model_path: ${oc.env:COSMOS3_PROJECT_DIR,..}/../models/cosmos3-edge-sft-3000/model_hf
+    sft_weights_path: ${oc.env:COSMOS3_EDGE_THIRD_SFT_WEIGHTS,${oc.env:COSMOS3_PROJECT_DIR,..}/../cosmos-sft/runs/edge-20261130-181634-sMq08A/libero_sft_cosmos3_edge/checkpoints/global_step_3000/actor/model_state_dict/full_weights.pt}
+    ema_enabled: false
+    camera_mode: image
+    image_size: [256, 256]
+    action_horizon: 16
+    fps: 20
+    train_time_embedder: false
+    keys_to_select: [vae2llm, llm2vae]
+  optim:
+    lr: 1.0e-5
+    use_fp32_master_params: true
+    adam_beta2: 0.999
+    weight_decay: 0.01
+    lr_scheduler: constant
+    lr_warmup_steps: 0
+    total_training_steps: null
+  fsdp_config:
+    strategy: fsdp
+    sharding_strategy: no_shard
+    forward_prefetch: false
+    mixed_precision:
+      buffer_dtype: null
+      cast_root_forward_inputs: false

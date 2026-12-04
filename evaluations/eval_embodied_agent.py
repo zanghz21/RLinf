@@ -36,6 +36,13 @@ mp.set_start_method("spawn", force=True)
 )
 def main(cfg) -> None:
     cfg.runner.task_type = "embodied_eval"
+    env_worker_cls = EnvWorker
+    collect_pace = OmegaConf.select(cfg, "env.eval.pace") is not None
+    if collect_pace:
+        from toolkits.cosmos3.pace_worker import PaceEnvWorker, prepare_pace_evaluation
+
+        prepare_pace_evaluation(cfg)
+        env_worker_cls = PaceEnvWorker
     cfg = validate_cfg(cfg)
     print(json.dumps(OmegaConf.to_container(cfg, resolve=True), indent=2))
 
@@ -47,8 +54,6 @@ def main(cfg) -> None:
     # wired into embodied evaluation.
     rollout_placement = component_placement.get_strategy("rollout")
     rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
-    # Default env worker; RTC on the huggingface path overrides it below.
-    env_worker_cls = EnvWorker
     if rollout_backend == "apxinf":
         from rlinf.workers.rollout.apxinf import ApxInfRolloutWorker
 
@@ -120,6 +125,10 @@ def main(cfg) -> None:
 
     runner.init_workers()
     runner.run()
+    if collect_pace:
+        from toolkits.cosmos3.pace_worker import verify_pace_evaluation
+
+        get_logger().info("Verified PACE collection at %s", verify_pace_evaluation(cfg))
 
 
 if __name__ == "__main__":

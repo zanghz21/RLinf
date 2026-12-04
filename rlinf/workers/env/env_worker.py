@@ -588,6 +588,14 @@ class EnvWorker(Worker):
         }
         return env_output, env_info, chunk_step_payload
 
+    def _reset_eval_env(self, stage_id: int, epoch: int):
+        """Reset an evaluation stage for the next rollout epoch."""
+        return self.eval_env_list[stage_id].reset()
+
+    def _step_eval_env(self, stage_id: int, raw_actions, chunk_actions):
+        """Step on controller actions with both representations available to collectors."""
+        return self.eval_env_list[stage_id].chunk_step(chunk_actions)
+
     def env_evaluate_step(
         self, raw_actions: torch.Tensor, stage_id: int
     ) -> tuple[EnvOutput, dict[str, Any]]:
@@ -607,7 +615,7 @@ class EnvWorker(Worker):
         env_info = {}
 
         obs_list, _, chunk_terminations, chunk_truncations, infos_list = (
-            self.eval_env_list[stage_id].chunk_step(chunk_actions)
+            self._step_eval_env(stage_id, raw_actions, chunk_actions)
         )
         if isinstance(obs_list, (list, tuple)):
             extracted_obs = obs_list[-1] if obs_list else None
@@ -1339,7 +1347,9 @@ class EnvWorker(Worker):
                     self.eval_prev_done[stage_id] = torch.zeros(
                         self.eval_num_envs_per_stage, dtype=torch.bool
                     )
-                    extracted_obs, infos = self.eval_env_list[stage_id].reset()
+                    extracted_obs, infos = self._reset_eval_env(
+                        stage_id, eval_rollout_epoch
+                    )
                     env_output = EnvOutput(
                         obs=extracted_obs,
                         final_obs=(

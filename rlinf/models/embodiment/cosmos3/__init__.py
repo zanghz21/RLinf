@@ -31,7 +31,7 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
-from omegaconf import DictConfig
+from omegaconf import DictConfig, open_dict
 
 from rlinf.models.embodiment.cosmos3.cosmos3_policy import Cosmos3Policy
 from rlinf.utils.logging import get_logger
@@ -266,4 +266,34 @@ def load_online_sft_weights(network: nn.Module, path: str | Path) -> None:
     logger.info("Loaded %d online SFT network tensors from %s", len(state), path)
 
 
-__all__ = ["Cosmos3Policy", "get_model", "load_online_sft_weights"]
+def build_pace_sft_model(cfg: DictConfig, *, train_wam: bool = False) -> Cosmos3Policy:
+    """Attach native Edge initialization and the PACE/LIBERO batch builder."""
+    from rlinf.models.embodiment.cosmos3.wovr_policy import Cosmos3WoVRPolicy
+
+    if (
+        cfg.camera_mode != "image"
+        or not cfg.sft_weights_path
+        or cfg.get("is_lora", False)
+        or cfg.get("wovr", {}).get("lora_enabled", False)
+    ):
+        raise ValueError("PACE SFT requires a single-view full Edge SFT checkpoint")
+    if train_wam:
+        cfg = cfg.copy()
+        with open_dict(cfg):
+            cfg.setdefault("train_action_input_projection", True)
+            cfg.setdefault("train_action_output_projection", True)
+            cfg.setdefault("train_action_modality_embedding", True)
+    policy = Cosmos3WoVRPolicy.from_pretrained(cfg)
+    return Cosmos3Policy(
+        policy.omni,
+        ema_enabled=False,
+        prepare_sft_batch=policy.prepare_sft_batch,
+    )
+
+
+__all__ = [
+    "Cosmos3Policy",
+    "build_pace_sft_model",
+    "get_model",
+    "load_online_sft_weights",
+]

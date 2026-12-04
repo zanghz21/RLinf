@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -44,9 +45,11 @@ class Cosmos3Policy(nn.Module, BasePolicy):
         *,
         lr_multipliers: dict[str, float] | None = None,
         ema_enabled: bool = True,
+        prepare_sft_batch: Callable[[Any], dict] | None = None,
     ):
         super().__init__()
         self.omni = model
+        self.prepare_sft_batch = prepare_sft_batch
         self.lr_multipliers: dict[str, float] = dict(lr_multipliers or {})
         self._ema_enabled = bool(ema_enabled) and bool(
             getattr(getattr(model, "config", None), "ema", None)
@@ -108,6 +111,8 @@ class Cosmos3Policy(nn.Module, BasePolicy):
 
         from cosmos_framework.utils.misc import to as _cosmos_to
 
+        if self.prepare_sft_batch is not None:
+            data = self.prepare_sft_batch(data)
         data = _cosmos_to(data, "cuda")
 
         if not getattr(self, "_vae_patch_applied", False):

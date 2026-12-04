@@ -81,6 +81,34 @@ The recipe initializes the actor, rollout, and shared simulator from the online 
 
 Set `runner.val_check_interval` to a positive number of updates to enable periodic evaluation in LIBERO physics. The evaluation uses Euler Flow ODE with four steps and shift 1. Training retains per-step action exploration for GRPO. Set `COSMOS3_EDGE_THIRD_ACTION_STATS` to override the checkpoint's LIBERO action statistics.
 
+### PACE on LIBERO Spatial
+
+The PACE collector runs the single-view policy in LIBERO physics. Each LeRobot episode has one row per observation and stores the normalized native action and the seven controller values passed to LIBERO. The last observation has `action_valid=false`. The manifest records the policy checkpoint, reset, and action statistics. The SFT stage reads these episodes with a reference frame and four history frames and supervises the next video chunk with `forward_dynamics`.
+
+Run from the existing RLinf checkout on baidu-h800:
+
+```bash
+bash examples/embodiment/run_cosmos3_wovr_pace.sh
+```
+
+The launcher prints the PID, run directory, and path to `collect.log`. Pass Hydra overrides as script arguments to change placement, parallelism, or the dataset budget.
+
+After collection, set `run` to the printed run directory and launch the RLinf FSDP SFT worker:
+
+```bash
+bash examples/sft/run_cosmos3_pace_sft.sh "data.train_data_paths=$run/lerobot"
+```
+
+On eight H800s, the collection recipe runs 384 LIBERO environments across RLinf workers, with 48 environments and a policy batch of 48 per GPU. It collects 150 trajectories per task. `lerobot/collection.json` verifies the task, seed, and reset IDs across all rank shards. To collect on fewer GPUs, set both `cluster.component_placement.env` and `cluster.component_placement.rollout` and choose a divisible `env.eval.total_num_envs`.
+
+The SFT recipe uses all visible GPUs and defaults to a global batch of eight. Set `cluster.component_placement.actor` to select cards. The global batch must be divisible by the per-GPU microbatch times the number of actor ranks. Each checkpoint includes the training state and an export under `actor/model_state_dict/full_weights.pt`.
+
+Set `data.pace.update_probability` to sample the training objective once per optimizer step. It defaults to 1 for PACE forward dynamics. For example, `data.pace.update_probability=0.7` selects PACE with probability 0.7 and LIBERO WAM with probability 0.3. All ranks and accumulation microbatches use the selected objective. WAM uses third-person LIBERO Spatial demonstrations by default. Set `data.pace.wam_data_paths` to a LIBERO LeRobot v3 suite directory or a list of suite directories. A probability of 0 uses LIBERO WAM only. With `p < 1`, the `train/pace_update` metric is 1 on a PACE step and 0 on a WAM step.
+
+To refresh the simulator after GRPO, run the same collection recipe with `actor.model.wovr.lora_enabled=true`, `runner.ckpt_path` set to the GRPO actor's `full_weights.pt`, and `env.eval.pace.seeds='[3,4]'`. Set `actor.model.sft_weights_path` in the SFT recipe to initialize from `WM_Base`.
+
+Set `cosmos.share_weights=false` in the WoVR trainer, `cosmos.simulator.model_path` to the native Edge model directory supplying the architecture and processor, and `cosmos.simulator.sft_weights_path` to the PACE output. The independent simulator uses the resulting online weights during the next policy-training stage.
+
 ## GRPO in LIBERO-Spatial
 
 To use LIBERO physics and task-success rewards, set `actor.model.model_path` and `env.train.action_stats_path` in the [LIBERO training configuration](../../examples/embodiment/config/libero_spatial_grpo_cosmos3.yaml), then run:
